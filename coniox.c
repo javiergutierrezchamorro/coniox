@@ -2798,7 +2798,12 @@ int cputs(const char *__str)
 			/* The run stepped one cell past the edge, so coniox_currentoffset is at (winwidth+1, row):
 			   fold that into the wrap deltas (one fewer op than backing up to the edge then applying
 			   putch()'s at-edge deltas). wrap==1: past-edge → col 1 next row = +(sw - winwidth).
-			   wrap==2: past-edge → col 1 bottom row (scrolled) = -winwidth. */
+			   wrap==2: past-edge → col 1 bottom row (scrolled) = -winwidth.
+			   wrap==0 (_wscroll = 0): coniox_wrap() leaves the cursor on the edge cell, so the cache
+			   must step back from the one-past-the-edge cell to the edge cell itself, exactly where
+			   putch() leaves it (5.27 fix: without this, every later run of the same line painted one
+			   cell right of the logical cursor and the cache drifted one cell per run while ti.curx
+			   kept reporting the edge column). */
 			ti.curx = (unsigned short) winwidth;
 			wrapped = coniox_wrap();
 			if (wrapped == 1)
@@ -2808,6 +2813,10 @@ int cputs(const char *__str)
 			else if (wrapped == 2)
 			{
 				coniox_currentoffset -= winwidth;
+			}
+			else
+			{
+				coniox_currentoffset--;
 			}
 		}
 		__str += runlen;

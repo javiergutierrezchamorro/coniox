@@ -270,13 +270,16 @@ VERSION HISTORY
 
 5.26 - 2026/11/19
  - Independent review of directvideo=1 and Windows hot paths (putch/cputs/cputws/gotoxy/textattr/gettext/puttext/movetext/delline/insline/clrscr/kbhit/getch/_setcursortype). Confirmed no unused private statics, no dead helpers, no residual recomputations of window geometry outside the coniox_winwidth/coniox_winheight cache, and no further safe micro-optimizations that would change observable behaviour. Version bumped for the review pass.
+
+5.27 - 2026/11/29
+ - Fixed DOS cputs() leaving the coniox_cell cache one cell PAST the window edge when a run filled the line exactly and _wscroll was 0 (the wrap==0 branch). coniox_wrap() leaves the cursor on the edge cell (col winwidth), so the cache must step back from the one-past-the-edge cell to the edge cell itself, exactly where putch() leaves it. With the cache desynced, every later run of the same line painted one cell right of the logical cursor (and, once the drift passed the screen edge, onto the next VRAM row / off-screen) while ti.curx kept reporting the edge column. Introduced by the 5.25 wrap-delta fold: the fold is arithmetically correct for wrap==1/2 (both re-verified), but the wrapped==0 case was missed - it applies no delta, so it needs the one-cell backup the fold removed. Corrupts output on any _wscroll=0 app whose text reaches the window edge (ZEROFILL sets _wscroll=0 at startup). Verified with a host simulation harness: full-screen cell-by-cell comparison against a reference CONIO model plus a randomized op fuzz (cputs/putch/gotoxy/window/clrscr/delline/insline/gettext/puttext) across directvideo 0/1 and emulator-flagged BIOS paths; the invariant "coniox_cell == cell(curx, cury) after every public call" now holds in every configuration.
 */
 
 #pragma once
 #ifndef _CONIOX_H_
 #define _CONIOX_H_
 
-#define coniox_version (526)
+#define coniox_version (527)
 #define coniox_build (__DATE__)
 
 #ifdef _MSC_VER
