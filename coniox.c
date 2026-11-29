@@ -24,12 +24,7 @@
         #include <wchar.h>
         static coniox_inline wchar_t coniox_ansi2unicode(char ch);
         static coniox_inline void coniox_putwchxyattr(int x, int y, wchar_t ch, int attr);
-        wchar_t *cgetws(wchar_t *__str);
-        int cputws(const wchar_t *__str);
-        int cwscanf(const wchar_t *__format, ...);
-        int cwprintf(const wchar_t *__format, ...);
-        wchar_t getwche(void);
-        wchar_t ungetwch(wchar_t __ch);
+        int cputws(const wchar_t *__str);       /* used by cwprintf() before its own definition */
 #endif
 
 static coniox_inline void coniox_putchxyattr(int x, int y, int ch, int attr);
@@ -239,7 +234,9 @@ static coniox_cellptr coniox_cell;      /* cell under the logical cursor, kept b
                         "cld" \
                         parm [EDI][ESI][ECX] \
                         modify exact [ECX EDX ESI EDI];
-                /* port in DX (low word of EDX), source in ESI, byte count in ECX: one REP OUTSB to a fixed I/O port (DAC data, etc.). */
+                /* port in DX (low word of EDX), source in ESI, byte count in ECX: one REP OUTSB to a fixed I/O port.
+                   General string-I/O primitive, kept even though the DAC palette writes must stay per-byte OUT (the REP OUTSB
+                   block write to 3C9h blacked the screen on real hardware). */
                 #pragma aux coniox_fmemout = \
                         "cld" \
                         "rep outsb" \
@@ -310,7 +307,8 @@ static coniox_cellptr coniox_cell;      /* cell under the logical cursor, kept b
                         "pop ds" \
                         parm [ES DI][DX SI][CX] \
                         modify exact [AX CX SI DI];
-                /* port in DX, far source in AX:SI, byte count in CX.
+                /* port in DX, far source in AX:SI, byte count in CX. Kept as a general string-I/O
+                   primitive (the DAC palette writes must stay per-byte OUT - see coniox_enhanced_palette).
                    Pure 8086 loop (LODSB/OUT/LOOP): REP OUTSB is 186+ and rejected when the
                    compiler CPU setting is 8086 (default DOS16 without -3/-4). */
                 #pragma aux coniox_fmemout = \
@@ -382,7 +380,9 @@ static coniox_cellptr coniox_cell;      /* cell under the logical cursor, kept b
                 }
         }
 
-        /* Byte stream to a fixed I/O port (DAC data, ATTR, etc.). */
+        /* Byte stream to a fixed I/O port. Kept as a general string-I/O primitive: the DAC palette writes
+           must stay per-byte OUT (the block write blacked the screen on real hardware), but other ports that
+           accept a REP OUTSB burst can use this. */
         static coniox_inline void coniox_fmemout(unsigned int port, const void coniox_far *src, size_t count)
         {
                 const unsigned char coniox_far *p = (const unsigned char coniox_far *) src;
@@ -760,12 +760,14 @@ static coniox_inline int coniox_wrap(void)
 /* ----------------------------------------------------------------------------------------------------------------- */
 static coniox_inline void coniox_flush_cursor(void)
 {
-        /* Deferred physical cursor sync: putch()/putwch() only set coniox_cursor_dirty; the wait points (kbhit/getch) and gotoxy() do the real sync. */
+        /* Deferred physical cursor sync: putch()/putwch() only set coniox_cursor_dirty; the wait points (kbhit/getch) and gotoxy() do the real sync.
+           gotoxy() must still see coniox_cursor_dirty == 1 here: on Windows its same-position fast path bails out when the flag is clear,
+           and then SetConsoleCursorPosition would never run and the physical cursor would freeze after putch()/cputs().
+           gotoxy() clears the flag itself once it has synced (or hidden) the cursor. */
         if ((!coniox_cursor_dirty) || (coniox_setcursortype == _NOCURSOR))
         {
                 return;
         }
-        coniox_cursor_dirty = 0;
         gotoxy(ti.curx, ti.cury);
 }
 
@@ -821,46 +823,50 @@ int putch(int __c)
         }
         else
         {
+                int moved = 0;
+
                 switch (__c)
                 {
                         case '\r':
-                                coniox_celladd(coniox_cell, -coniox_cr());
+                                moved = coniox_cr();
+                                coniox_celladd(coniox_cell, -moved);
                                 break;
                         case '\n':
                                 if (coniox_lf())
                                 {
                                         coniox_celladd(coniox_cell, ti.screenwidth);
+                                        moved = 1;
                                 }
                                 break;
                         case '\b':
-                                coniox_celladd(coniox_cell, -coniox_bs());
+                                moved = coniox_bs();
+                                coniox_celladd(coniox_cell, -moved);
                                 break;
                 }
-                coniox_cursor_dirty = 1;
+                /* Only a control char that really moves the cursor sets dirty (the printable
+                   branch has done this since 5.25): a CR at column 1, a BS at column 1 and an
+                   LF that scrolled or hit _wscroll=0 leave the cursor where it was, and the
+                   flush they used to trigger only re-synced an already-synced cursor. */
+                if (moved)
+                {
+                        coniox_cursor_dirty = 1;
+                }
         }
         return(__c & 0xFF);
 }
 
 
 /* ----------------------------------------------------------------------------------------------------------------- */
-char *cgets(char *__str)
+/* Line editor shared by cgets() and getpass(): reads chars until Enter/EOF, skips extended keys,
+   handles backspace on the spot (erases the cell, moves the deferred cursor back). echo != 0
+   prints that char instead of the typed one (getpass('*')), echo == 0 echoes the char itself.
+   Returns the length. The flush covers the putch() echoes, like getche() already does. */
+static int coniox_readline(char *str, int maxlen, int echo)
 {
-        char *str;
-        int maxlen;
         int length = 0;
         int ch = 0;
-        int x, y;
-
-        coniox_ready();
-
-        if (__str == NULL)
-        {
-                return(NULL);
-        }
-        str = __str + 2;
-        maxlen = (int) (unsigned char) __str[0] - 1;
-        x = ti.curx;
-        y = ti.cury;
+        int x = ti.curx;
+        int y = ti.cury;
 
         while (ch != '\r' && ch != EOF)
         {
@@ -871,27 +877,40 @@ char *cgets(char *__str)
                 }
                 else if (ch != '\r' && ch != EOF)
                 {
-                        switch (ch)
+                        if (ch == '\b')
                         {
-                                case '\b':
-                                        if (length > 0)
-                                        {
-                                                coniox_putchxyattr(ti.winleft + x - 1 + --length, ti.wintop + y - 1, ' ', ti.attribute);
-                                        }
-                                        gotoxy(x + length, y);
-                                        break;
-                                default:
-                                        if (length < maxlen)
-                                        {
-                                                putch(ch);
-                                                str[length++] = (char) ch;
-                                        }
+                                if (length > 0)
+                                {
+                                        coniox_putchxyattr(ti.winleft + x - 1 + --length, ti.wintop + y - 1, ' ', ti.attribute);
+                                }
+                                gotoxy(x + length, y);
+                        }
+                        else if (length < maxlen)
+                        {
+                                putch(echo ? echo : ch);
+                                str[length++] = (char) ch;
                         }
                 }
         }
+        coniox_flush_cursor();
+        return length;
+}
+
+char *cgets(char *__str)
+{
+        char *str;
+        int length;
+
+        coniox_ready();
+
+        if (__str == NULL)
+        {
+                return(NULL);
+        }
+        str = __str + 2;
+        length = coniox_readline(str, (int) (unsigned char) __str[0] - 1, 0);
         __str[1] = (char) length;
         str[length] = 0;
-        coniox_flush_cursor();  /* the loop echoed via putch(): sync the deferred cursor, like getche() already does */
         return str;
 }
 
@@ -974,44 +993,12 @@ int getche(void)
 char *getpass(const char *__prompt)
 {
         static char str[PASS_MAX + 1];
-        int length = 0;
-        int ch = 0;
-        int x, y;
+        int length;
 
         coniox_ready();
         cputs(__prompt);
-        x = ti.curx;
-        y = ti.cury;
-
-        while (ch != '\r' && ch != EOF)
-        {
-                ch = getch();
-                if (ch == 0)
-                {
-                        getch();        /* extended key: consume its scan code */
-                }
-                else if (ch != '\r' && ch != EOF)
-                {
-                        switch (ch)
-                        {
-                                case '\b':
-                                        if (length > 0)
-                                        {
-                                                coniox_putchxyattr(ti.winleft + x - 1 + --length, ti.wintop + y - 1, ' ', ti.attribute);
-                                        }
-                                        gotoxy(x + length, y);
-                                        break;
-                                default:
-                                        if (length < PASS_MAX)
-                                        {
-                                                putch('*');
-                                                str[length++] = (char) ch;
-                                        }
-                        }
-                }
-        }
+        length = coniox_readline(str, PASS_MAX, '*');
         str[length] = 0;
-        coniox_flush_cursor();  /* the loop echoed via putch(): sync the deferred cursor, like getche() already does */
         return(str);
 }
 
@@ -1134,6 +1121,7 @@ wchar_t *cgetws(wchar_t *__str)
 wchar_t putwch(wchar_t __c)
 {
         int winwidth;
+        int moved;
 
 
         coniox_ready();
@@ -1142,26 +1130,33 @@ wchar_t putwch(wchar_t __c)
         switch (__c)
         {
                 case L'\r':
-                        coniox_cr();
+                        moved = coniox_cr();
                         break;
                 case L'\n':
-                        coniox_lf();
+                        moved = coniox_lf();
                         break;
                 case L'\b':
-                        coniox_bs();
+                        moved = coniox_bs();
                         break;
                 default:
                         coniox_putwchxyattr(ti.winleft + ti.curx - 1, ti.wintop + ti.cury - 1, __c, ti.attribute);
                         if (ti.curx < winwidth)
                         {
                                 ti.curx++;
+                                moved = 1;
                         }
                         else
                         {
-                                coniox_wrap();
+                                moved = coniox_wrap();
                         }
         }
-        coniox_cursor_dirty = 1;
+        /* Same precise dirty as putch(): only a char that really moves the cursor marks the
+           physical one as lagging (a CR/BS at column 1, an LF that scrolled or hit
+           _wscroll=0, and the _wscroll=0 edge overwrite do not move it). */
+        if (moved)
+        {
+                coniox_cursor_dirty = 1;
+        }
         return(__c);
 }
 
@@ -1228,6 +1223,8 @@ static wchar_t coniox_oem2uni[256];     /* OEM byte -> Unicode, built once at in
 static unsigned short coniox_last_console_attr = 0xFFFF;        /* last attribute passed to SetConsoleTextAttribute; 0xFFFF forces the first textattr() to sync */
 static DWORD coniox_input_mode = 0;     /* console input mode cached at init; getch() toggles ENABLE_PROCESSED_INPUT off this value instead of a per-key GetConsoleMode() syscall */
 static int coniox_input_ok = 0;         /* GetConsoleMode() succeeded at init (false => redirected stdin, getch() returns EOF) */
+static int coniox_origw = 80;           /* visible screen size at program startup, captured at init; textmode(_ORIGMODE) restores it */
+static int coniox_origh = 25;
 
 
 /* ----------------------------------------------------------------------------------------------------------------- */
@@ -1275,6 +1272,8 @@ void coniox_init(const void *title)
         coniox_orgy = info.srWindow.Top;
         ti.screenwidth = (unsigned short) (info.srWindow.Right - info.srWindow.Left + 1);
         ti.screenheight = (unsigned short) (info.srWindow.Bottom - info.srWindow.Top + 1);
+        coniox_origw = ti.screenwidth;
+        coniox_origh = ti.screenheight;
         ti.winleft = 1;
         ti.wintop = 1;
         ti.winright = ti.screenwidth;
@@ -1310,7 +1309,12 @@ void coniox_init(const void *title)
                 /* Cache the resting input mode once: getch() toggles ENABLE_PROCESSED_INPUT off
                    this cached value per key instead of re-reading it with a GetConsoleMode() call.
                    coniox_input_ok stays 0 for redirected stdin so getch() can return EOF. */
-                coniox_input_mode = m | ENABLE_WINDOW_INPUT;
+                /* Mouse input is stripped from the resting mode: coniox has no mouse API and
+                   kbhit()/getch() only ever discarded mouse events, so leaving the bit on made
+                   every mouse move queue an event that woke getch()'s wait and cost kbhit() a
+                   Peek plus a 16-event Read per batch just to drop it. Keyboard and window-resize
+                   events (ENABLE_WINDOW_INPUT) keep working unchanged. */
+                coniox_input_mode = (m | ENABLE_WINDOW_INPUT) & ~(DWORD) ENABLE_MOUSE_INPUT;
                 coniox_input_ok = 1;
                 SetConsoleMode(coniox_console_input, coniox_input_mode);
         }
@@ -1353,6 +1357,7 @@ int cputs(const char *__str)
         unsigned long attrcell;
         int winwidth;
         int baseX, baseY;
+        int oldx, oldy;
         COORD c = { 0, 0 };
         SMALL_RECT r;
         COORD s;
@@ -1371,6 +1376,8 @@ int cputs(const char *__str)
         attrcell = (unsigned long) ti.attribute << 16;
         baseX = coniox_orgx + ti.winleft - 2;
         baseY = coniox_orgy + ti.wintop - 2;
+        oldx = ti.curx;
+        oldy = ti.cury;
 
         while (*__str)
         {
@@ -1513,8 +1520,15 @@ int cputs(const char *__str)
                 __str += runlen;
         }
         /* Deferred physical cursor sync, exactly like DOS cputs() and putch(): the real cursor is programmed
-                at the next wait point (kbhit/getch/cgets/getpass/delay) via coniox_flush_cursor(), or at exit. */
-        coniox_cursor_dirty = 1;
+                at the next wait point (kbhit/getch/cgets/getpass/delay) via coniox_flush_cursor(), or at exit.
+                The flag is only raised when the call actually moved the logical cursor: WriteConsoleOutput neither
+                reads nor moves the console cursor, so a cputs() that only overwrote cells (empty string, a CR at
+                column 1, an LF that scrolled, _wscroll=0 edge output) leaves the physical cursor already in place,
+                and the sync it used to trigger was a no-op SetConsoleCursorPosition syscall. */
+        if ((ti.curx != oldx) || (ti.cury != oldy))
+        {
+                coniox_cursor_dirty = 1;
+        }
         return (int)(__str - orig);
 }
 
@@ -1529,6 +1543,7 @@ int cputws(const wchar_t *__str)
         unsigned long attrcell;
         int winwidth;
         int baseX, baseY;
+        int oldx, oldy;
         COORD c = { 0, 0 };
         SMALL_RECT r;
         COORD s;
@@ -1546,6 +1561,8 @@ int cputws(const wchar_t *__str)
         attrcell = (unsigned long) ti.attribute << 16;
         baseX = coniox_orgx + ti.winleft - 2;
         baseY = coniox_orgy + ti.wintop - 2;
+        oldx = ti.curx;
+        oldy = ti.cury;
 
         while (*__str)
         {
@@ -1703,9 +1720,12 @@ int cputws(const wchar_t *__str)
                 }
                 __str += runlen;
         }
-        /* Deferred physical cursor sync, exactly like DOS cputs(): the real cursor is programmed
-                at the next wait point via coniox_flush_cursor(), or at exit. */
-        coniox_cursor_dirty = 1;
+        /* Deferred physical cursor sync, same precise flag as cputs(): dirty only when the
+                logical cursor really moved (see cputs() for the cases that do not). */
+        if ((ti.curx != oldx) || (ti.cury != oldy))
+        {
+                coniox_cursor_dirty = 1;
+        }
         return (int)(__str - orig);
 }
 
@@ -1857,7 +1877,13 @@ int getch(void)
         {
                 return(EOF);    /* redirected input (GetConsoleMode failed at init) */
         }
-        SetConsoleMode(coniox_console_input, coniox_input_mode & ~(DWORD)ENABLE_PROCESSED_INPUT);       /* Ctrl+C is a key, not a signal */
+        if (coniox_input_mode & ENABLE_PROCESSED_INPUT)
+        {
+                /* Ctrl+C is a key, not a signal. When the resting mode never had the bit, the two
+                   SetConsoleMode calls around the read are no-ops and both are skipped: 2 syscalls
+                   less per key (getch/getwch/getche/cgets/getpass/cscanf all funnel through here). */
+                SetConsoleMode(coniox_console_input, coniox_input_mode & ~(DWORD)ENABLE_PROCESSED_INPUT);
+        }
         while (!kbhit())
         {
                 WaitForSingleObject(coniox_console_input, INFINITE);
@@ -1871,7 +1897,10 @@ int getch(void)
                         getch_last_extended_key = ir.Event.KeyEvent.wVirtualScanCode;
                 }
         }
-        SetConsoleMode(coniox_console_input, coniox_input_mode);        /* restore the cached resting mode */
+        if (coniox_input_mode & ENABLE_PROCESSED_INPUT)
+        {
+                SetConsoleMode(coniox_console_input, coniox_input_mode);        /* restore the cached resting mode */
+        }
         return(ch);
 }
 
@@ -2270,7 +2299,29 @@ void textmode(int __newmode)
         }
         /* DigitalMars crashes if SetConsoleScreenBufferInfoEx is used */
         #if (!defined(__ZTC__))
-                if (__newmode != ti.currmode)
+                if (__newmode == _ORIGMODE)
+                {
+                        /* Restore the visible size captured at init: the C40/C80 mode value alone cannot express an 80x50 (or 40x14) startup. */
+                        CONSOLE_SCREEN_BUFFER_INFOEX info;
+
+                        info.cbSize = sizeof(info);
+                        if (GetConsoleScreenBufferInfoEx(coniox_console_output, &info))
+                        {
+                                info.dwSize.X = (short) coniox_origw;
+                                info.dwSize.Y = (short) coniox_origh;
+                                info.srWindow.Left = 0;
+                                info.srWindow.Top = 0;
+                                info.srWindow.Right = (short) (coniox_origw - 1);
+                                info.srWindow.Bottom = (short) (coniox_origh - 1);
+                                info.dwCursorPosition.X = 0;
+                                info.dwCursorPosition.Y = 0;
+                                if (SetConsoleScreenBufferInfoEx(coniox_console_output, &info))
+                                {
+                                        ti.currmode = (unsigned short) ((coniox_origw <= 40) ? C40 : C80);
+                                }
+                        }
+                }
+                else if (__newmode != ti.currmode)
                 {
                         /* Mode table: first match wins; any unlisted mode falls back to 80x25. */
                         static const struct { int mode; short w, h; } coniox_modes[] =
@@ -2290,35 +2341,38 @@ void textmode(int __newmode)
                                 { C4350,  80, 50 },
                                 { BW40,   40, 25 }, { C40,    40, 25 },
                                 { BW80,   80, 25 }, { C80,    80, 25 },
-                                { _ORIGMODE, 80, 25 }, { MONO, 80, 25 }
+                                { MONO,   80, 25 }
                         };
                         CONSOLE_SCREEN_BUFFER_INFOEX info;
                         unsigned int mi;
 
                         info.cbSize = sizeof(info);
-                        GetConsoleScreenBufferInfoEx(coniox_console_output, &info);
-                        info.dwSize.X = 80;
-                        info.dwSize.Y = 25;
-                        for (mi = 0; mi < sizeof(coniox_modes) / sizeof(coniox_modes[0]); mi++)
+                        /* A failed Get would leave garbage geometry for SetConsoleScreenBufferInfoEx to apply: skip the resize instead. */
+                        if (GetConsoleScreenBufferInfoEx(coniox_console_output, &info))
                         {
-                                if (coniox_modes[mi].mode == __newmode)
+                                info.dwSize.X = 80;
+                                info.dwSize.Y = 25;
+                                for (mi = 0; mi < sizeof(coniox_modes) / sizeof(coniox_modes[0]); mi++)
                                 {
-                                        info.dwSize.X = coniox_modes[mi].w;
-                                        info.dwSize.Y = coniox_modes[mi].h;
-                                        break;
+                                        if (coniox_modes[mi].mode == __newmode)
+                                        {
+                                                info.dwSize.X = coniox_modes[mi].w;
+                                                info.dwSize.Y = coniox_modes[mi].h;
+                                                break;
+                                        }
                                 }
-                        }
-                        /* SetConsoleScreenBufferInfoEx applies the whole structure: the window and the cursor must fit the new buffer size, or the call fails. */
-                        info.srWindow.Left = 0;
-                        info.srWindow.Top = 0;
-                        info.srWindow.Right = info.dwSize.X - 1;
-                        info.srWindow.Bottom = info.dwSize.Y - 1;
-                        info.dwCursorPosition.X = 0;
-                        info.dwCursorPosition.Y = 0;
-                        info.dwMaximumWindowSize = info.dwSize;
-                        if (SetConsoleScreenBufferInfoEx(coniox_console_output, &info))
-                        {
-                                ti.currmode = (unsigned short) __newmode;
+                                /* SetConsoleScreenBufferInfoEx applies the whole structure: the window and the cursor must fit the new buffer size, or the call fails. */
+                                info.srWindow.Left = 0;
+                                info.srWindow.Top = 0;
+                                info.srWindow.Right = info.dwSize.X - 1;
+                                info.srWindow.Bottom = info.dwSize.Y - 1;
+                                info.dwCursorPosition.X = 0;
+                                info.dwCursorPosition.Y = 0;
+                                info.dwMaximumWindowSize = info.dwSize;
+                                if (SetConsoleScreenBufferInfoEx(coniox_console_output, &info))
+                                {
+                                        ti.currmode = (unsigned short) __newmode;
+                                }
                         }
                 }
         #endif
@@ -2527,6 +2581,7 @@ void delay(unsigned int ms)
 
 static void coniox_idle(void);
 static int coniox_get_is_emulator(void);
+static int coniox_emulator(void);
 static int coniox_detect_dosbox_vesa(void);
 #if (defined(__DJGPP__)) || (defined(__FLAT__))
 static int coniox_dpmi_alloc_dos(unsigned int bytes, unsigned int *seg, unsigned int *sel);
@@ -2535,14 +2590,16 @@ static void coniox_dpmi_free_dos(unsigned int sel);
 static void coniox_blink(unsigned int blink);
 static void coniox_enhanced_palette(unsigned int pal);
 static void coniox_exit(void);
-static int coniox_is_emulator = 0;
+static int coniox_is_emulator = -1;      /* -1 = not detected yet: the probe (port 4F4h + VBE INT 10h) only runs when delline()/insline() need it, never at startup */
 static unsigned short coniox_kb_start = 0;      /* BIOS keyboard buffer start (BDA 0040:0080), cached at init; getch()/ungetch() read this instead of two far peeks per key */
 static unsigned short coniox_kb_end = 0;        /* BIOS keyboard buffer end   (BDA 0040:0082), cached at init */
+static int coniox_origmode = -1;                /* video mode at program startup, captured once at the first init; textmode(_ORIGMODE) restores it */
 
 /* ----------------------------------------------------------------------------------------------------------------- */
 void coniox_init(const void* title)
 {
         unsigned int cursor;
+        unsigned char bioswidth = 0;
         union REGS r;
 
         (void) title;   /* W303: suppress unused parameter warning */
@@ -2570,7 +2627,14 @@ void coniox_init(const void* title)
                         r.h.ah = 0xF;
                         coniox_int86(0x10, &r, &r);
                         ti.currmode = r.h.al & 0x7F;
+                        bioswidth = r.h.ah;     /* AH=0Fh also reports the column count: reused below instead of a second INT 10h call */
                 }
+        }
+        /* textmode(_ORIGMODE) must restore the mode the program started in, so it is captured here,
+           once: re-inits after textmode() would otherwise overwrite it with the switched-to mode. */
+        if (coniox_origmode < 0)
+        {
+                coniox_origmode = ti.currmode;
         }
 
         #if (defined(__FLAT__))
@@ -2616,9 +2680,7 @@ void coniox_init(const void* title)
         }
         else
         {
-                r.h.ah = 0xF;
-                coniox_int86(0x10, &r, &r);
-                ti.screenwidth = r.h.ah;
+                ti.screenwidth = bioswidth;     /* already read by the AH=0Fh call above */
                 if (ti.currmode == C4350)
                 {
                         ti.screenheight = 50;
@@ -2634,12 +2696,15 @@ void coniox_init(const void* title)
         {
                 ti.screenheight = 25;
         }
-        /* A garbage BDA cursor (cold boot, emulator quirks) must not reach
-           coniox_cell below: it is derived directly from (curx, cury) and would
-           point outside the VRAM window, so the first putch() would write there.
-           ti.screenwidth is trusted (the video mode just reported it); the
-           position is the only field taken raw. The Windows init already clamps
-           its position; this is the DOS counterpart. */
+        /* Same plausibility check for the column count: BDA 0040:004A is only
+           meaningful once the mode has been set. Reject garbage before it
+           reaches coniox_winsize()/coniox_offset(), which would compute
+           addresses outside the VRAM window. */
+        if (ti.screenwidth < 2 || ti.screenwidth > 132)
+        {
+                ti.screenwidth = 80;
+        }
+        /* ti.screenwidth is now validated; the position is the only field taken raw. */
         if (ti.curx < 1 || ti.curx > ti.screenwidth)
         {
                 ti.curx = 1;
@@ -2669,9 +2734,6 @@ void coniox_init(const void* title)
         coniox_readnormattr();
         ti.attribute = ti.normattr;
 
-
-        /* Get if under emulator */
-        coniox_is_emulator = coniox_get_is_emulator();
 
         /* Activate blink */
         coniox_blink(1);
@@ -3072,7 +3134,7 @@ static int coniox_detect_dosbox_vesa(void)
         coniox_fmemcpy(block, marker, sizeof(marker));
 
         memset(&inregs, 0, sizeof(inregs));
-        memset(&sregs, 0, sizeof(sregs));
+        segread(&sregs);        /* keep the real DS/ES/SS: int86x() loads them into the CPU for the BIOS call (a zeroed DS is not safe) */
         coniox_w(inregs).ax = 0x4F00;
 #if (defined(__DJGPP__)) || (defined(__FLAT__))
         /* seg already holds the real-mode segment returned by the DPMI alloc; offset inside the paragraph is 0. */
@@ -3156,30 +3218,66 @@ static int coniox_get_is_emulator(void)
 
 
 /* ----------------------------------------------------------------------------------------------------------------- */
+static int coniox_emulator(void)
+{
+        if (coniox_is_emulator < 0)
+        {
+                coniox_is_emulator = coniox_get_is_emulator();
+        }
+        return(coniox_is_emulator);
+}
+
+
+/* ----------------------------------------------------------------------------------------------------------------- */
 static void coniox_enhanced_palette(unsigned int pal)
 {
         unsigned int i;
         const unsigned char (*coniox_rgb)[3];
         /* In text modes the attribute controller maps colour 0-15 to these DAC registers, not to DAC 0-15. */
         static const unsigned char coniox_dac[16] = {0, 1, 2, 3, 4, 5, 20, 7, 56, 57, 58, 59, 60, 61, 62, 63};
+        /* Enhanced palette 5.30: vivid, tuned against the palettes actually used in text mode -
+           the VGA DAC defaults (0x00/0x15/0x2A/0x3F steps, brown as darkened yellow), xterm/VT102
+           (dark primaries at 80% = 205/255 ~= 0x33, bright primaries at 100%), the Windows console
+           "Campbell" scheme (pure saturated primaries, blue #0037DA) and the Linux VT console
+           (VGA-classic 0xAA/0x55 grays). Rules:
+           - Dark primaries keep 100% saturation with the dominant channel raised 0x2A -> 0x33:
+             more vivid AND more contrast on black (WCAG): green 6.75 -> 9.87, red 2.71 -> 3.64,
+             magenta 3.29 -> 4.53, brown 4.01 -> 5.67.
+           - Blue stays pure (R = G = 0) at 0x34: it is the ZEROFILL work background, and any
+             second channel would eat the contrast of the disk-map zone colors painted on it; it
+             still gains 1.58 -> 1.94 as a foreground, keeps white text at 10.9:1 and every zone
+             color at 4.1:1 or better.
+           - Cyan keeps the VGA 0x2A: it is both a foreground (7.3:1) and the ZEROFILL header
+             background, where white text holds the VGA 2.9:1 ratio.
+           - Light variants keep the VGA full-primary form (0x3F primary + 0x15 mix). Only the
+             weak ones change: light blue (worst color on the blue background: 2.6:1 VGA, 1.8:1
+             5.29) becomes the azure 0x18/0x28/0x3F at 4.2:1 on blue and 8.1:1 on black; light
+             red and light magenta take a slightly wider mix for 4.1:1 / 4.4:1 on blue. Yellow
+             goes pure 0x3F/0x3F/0x00. Light green and light cyan were already optimal (VGA).
+           - Gray ramp restored and lifted: color 8 is gray again (5.29 had navy 00 00 1D there,
+             the darkest cell of the whole table at 1.3:1) and brighter than VGA (3.8 vs 2.8:1);
+             color 7 moves closer to white (10.8 vs 9.0:1).
+           Net result: every color has an equal or better WCAG contrast on black than the stock
+           VGA palette (yellow -0.7%, its luminance was already at the R+G maximum, traded for
+           100% saturation); worst color of the table is now blue at 1.94:1 (VGA 1.58, 5.29 1.26). */
         static const unsigned char coniox_palette[16][3] =
         {
                 {0x00, 0x00, 0x00},
-                {0x00, 0x00, 0x24},
-                {0x00, 0x24, 0x04},
-                {0x00, 0x22, 0x28},
-                {0x24, 0x00, 0x00},
-                {0x28, 0x08, 0x2A},
-                {0x30, 0x30, 0x08},
-                {0x2B, 0x2B, 0x2B},
-                {0x00, 0x00, 0x1D},
-                {0x04, 0x08, 0x3C},
-                {0x00, 0x28, 0x0E},
-                {0x00, 0x1F, 0x3F},
-                {0x28, 0x04, 0x10},
-                {0x2C, 0x08, 0x3F},
-                {0x30, 0x2A, 0x10},
-                {0x30, 0x30, 0x3F}
+                {0x00, 0x00, 0x34},     /* blue: pure, brighter than the VGA 0x2A */
+                {0x00, 0x33, 0x00},     /* green: xterm's 205 */
+                {0x00, 0x2A, 0x2A},     /* cyan: VGA value, doubles as the header background */
+                {0x33, 0x00, 0x00},     /* red */
+                {0x33, 0x00, 0x33},     /* magenta */
+                {0x33, 0x1A, 0x00},     /* brown: keeps the VGA 2:1 red/green ratio */
+                {0x2E, 0x2E, 0x2E},     /* light gray */
+                {0x1A, 0x1A, 0x1A},     /* dark gray: gray again, brighter than VGA 0x15 */
+                {0x18, 0x28, 0x3F},     /* light blue: azure, 4.2:1 on the blue background */
+                {0x15, 0x3F, 0x15},     /* light green: VGA value, already optimal */
+                {0x15, 0x3F, 0x3F},     /* light cyan: VGA value, already optimal */
+                {0x3F, 0x1C, 0x1C},     /* light red: 4.1:1 on blue (VGA 4.2, 5.29 1.9) */
+                {0x3F, 0x18, 0x3F},     /* light magenta: 4.4:1 on blue */
+                {0x3F, 0x3F, 0x00},     /* yellow: pure, maximum saturation */
+                {0x3F, 0x3F, 0x3F}
         };
         /* Standard VGA colours, as the BIOS programs them in the DAC registers above. */
         static const unsigned char coniox_default[16][3] =
@@ -3212,16 +3310,17 @@ static void coniox_enhanced_palette(unsigned int pal)
 
         if (directvideo)
         {
-                /* Text-mode attribute → DAC map is fixed and non-linear: 0-5, 20, 7, 56-63.
-                   Four index writes + four bulk data bursts (no runtime run detection). */
-                outportb(0x3C8, 0);
-                coniox_fmemout(0x3C9, &coniox_rgb[0][0], 18);   /* attrs 0-5  → DAC 0-5   */
-                outportb(0x3C8, 20);
-                coniox_fmemout(0x3C9, &coniox_rgb[6][0], 3);    /* attr  6   → DAC 20    */
-                outportb(0x3C8, 7);
-                coniox_fmemout(0x3C9, &coniox_rgb[7][0], 3);    /* attr  7   → DAC 7     */
-                outportb(0x3C8, 56);
-                coniox_fmemout(0x3C9, &coniox_rgb[8][0], 24);   /* attrs 8-15 → DAC 56-63 */
+                /* Same sequence as CONIOX 5.00 (the one known to work on VMware): the DAC index is written for every register, no auto-increment bursts,
+                   and the R,G,B triple goes out as three individual OUTs to 3C9h. The coniox_fmemout() block write (one REP OUTSB on Watcom FLAT) turned
+                   out to black the screen out, so the DAC stays on the per-byte sequence that always worked - do not fold the triple back into a string
+                   write; use coniox_fmemout() only for ports that tolerate it. */
+                for (i = 0; i < 16; i++)
+                {
+                        outportb(0x3C8, coniox_dac[i]);
+                        outportb(0x3C9, coniox_rgb[i][0]);      /* R */
+                        outportb(0x3C9, coniox_rgb[i][1]);      /* G */
+                        outportb(0x3C9, coniox_rgb[i][2]);      /* B */
+                }
         }
         else
         {
@@ -3339,6 +3438,11 @@ void textmode(int __newmode)
         {
                 __newmode = ti.currmode;
         }
+        if (__newmode == _ORIGMODE)
+        {
+                /* Restore the mode captured at the first init; coniox_init() is what knows it. */
+                __newmode = coniox_origmode;
+        }
         /* INT 10h only knows the BIOS text modes (BW40, C40, BW80, C80, MONO) plus the emulated C4350: anything else would select a graphics mode. */
         if (__newmode != ti.currmode && (__newmode == C4350 || __newmode == MONO || (unsigned int) __newmode <= C80))
         {
@@ -3371,6 +3475,17 @@ void textmode(int __newmode)
         textattr(ti.normattr);
         clrscr();
         _setcursortype(_NORMALCURSOR);
+}
+
+
+/* ----------------------------------------------------------------------------------------------------------------- */
+/* One 6845 CRTC register (index at 3D4h, data at 3D5h). One 16-bit OUT to 3D4h (index in AL, data in AH) instead of two 8-bit OUT: an ISA/PCI word OUT is
+   delivered as two byte cycles, low byte to 3D4h (index) then high byte to 3D5h (data), which is exactly what every real and virtual VGA decodes, so the
+   fast form is also the portable one. The coniox_crtc_word_test() probe (5 I/O accesses per init and a branch on every register write) is gone. */
+
+static coniox_inline void coniox_crtc(unsigned char index, unsigned char value)
+{
+        outportw(coniox_basecrt, ((unsigned int) value << 8) | index);
 }
 
 
@@ -3427,8 +3542,8 @@ void _setcursortype(int __cur_t)
                                 cursor_end = cellheight - 1;
                                 break;
                 }
-                outportw(coniox_basecrt, (cursor_start << 8) | 0x0A);   /* index 3D4h + data 3D5h in one 16-bit OUT, like gotoxy() */
-                outportw(coniox_basecrt, (cursor_end << 8) | 0x0B);
+                coniox_crtc(0x0A, (unsigned char) cursor_start);
+                coniox_crtc(0x0B, (unsigned char) cursor_end);
 
                 /* Re-program the cursor address: while the cursor was hidden gotoxy()
                         skipped the CRTC update, so 0x0E/0x0F can hold a stale position.
@@ -3529,8 +3644,8 @@ void gotoxy(int __x, int __y)
                         {
                                 pokew(0x40, 0x50, (scry << 8) | (scrx & 0xFF)); /* Put cursor position in BIOS */
                                 /* CRTC index+data in one 16-bit OUT (index at 3D4h, data at 3D5h): two port writes instead of four. */
-                                outportw(coniox_basecrt, ((cursor & 0xFF) << 8) | 0x0F);
-                                outportw(coniox_basecrt, (cursor & 0xFF00) | 0x0E);
+                                coniox_crtc(0x0F, (unsigned char) (cursor & 0xFF));
+                                coniox_crtc(0x0E, (unsigned char) ((cursor >> 8) & 0xFF));
                         }
                 }
                 else
@@ -3566,7 +3681,7 @@ void delline(void)
 {
         coniox_ready();
         /* Seems to be faster using BIOS under emulators */
-        if ((directvideo) && (!coniox_is_emulator))
+        if ((directvideo) && (!coniox_emulator()))
         {
                 unsigned short coniox_far *srcrow;
                 unsigned short coniox_far *dstrow;
@@ -3617,7 +3732,7 @@ void insline(void)
 {
         coniox_ready();
         /* Seems to be faster using BIOS under emulators */
-        if ((directvideo) && (!coniox_is_emulator))
+        if ((directvideo) && (!coniox_emulator()))
         {
                 size_t rowbytes;
                 int sw, ytop, width;
@@ -3749,11 +3864,27 @@ int puttext(int __left, int __top, int __right, int __bottom, void coniox_far *_
 }
 
 /* ----------------------------------------------------------------------------------------------------------------- */
+/* Copies one row of cells, backwards when the destination overlaps the source inside that
+   row. That inside-row overlap only exists when dy == 0 and 0 < dx < w (dst = src + dx);
+   for any other dy the row stride keeps the destination outside the row being read, so a
+   forward copy is already safe - the flag just folds that one case into the loop. */
+static coniox_inline void coniox_rowcopy(unsigned short coniox_far *dst, const unsigned short coniox_far *src, size_t bytes, int backward)
+{
+        if (backward)
+        {
+                coniox_fmemcpyr(dst, src, bytes);
+        }
+        else
+        {
+                coniox_fmemcpy(dst, src, bytes);
+        }
+}
+
 int movetext(int __left, int __top, int __right, int __bottom, int __destleft, int __desttop)
 {
         unsigned short coniox_far *src;
         unsigned short coniox_far *dst;
-        int w, h, sw, dx, dy, row;
+        int w, h, sw, dx, dy, row, backward;
         size_t rowbytes, blockbytes;
 
         coniox_ready();
@@ -3779,23 +3910,19 @@ int movetext(int __left, int __top, int __right, int __bottom, int __destleft, i
         dy = __desttop - __top;
         src = coniox_offset(__left - 1, __top - 1);
         dst = coniox_offset(__destleft - 1, __desttop - 1);
-        /* Hoisted out of the per-row loops: the compiler could not prove w loop-invariant through the coniox_fmemcpy/fmemcpyr call. */
+        /* Hoisted out of the per-row loops: the compiler could not prove w loop-invariant through the coniox_rowcopy call. */
         rowbytes = (size_t) w * sizeof(unsigned short);
         blockbytes = rowbytes * (size_t) h;
 
-        if (dy == 0 && dx > 0 && dx < w)
+        /* Within-row overlap exists only when dy == 0 and 0 < dx < w (verified against a
+           memmove reference for every dx/dy/w/h combination); when w == sw there is no room
+           for dx != 0. The row ORDER handles the vertical overlap (dy): bottom-up when the
+           destination block is below and overlaps (like insline()), top-down otherwise
+           (like delline()). This replaces the three-way branch of 5.30 with the same
+           copy decisions folded into one flag. */
+        backward = (dx > 0 && dx < w);
+        if (dy > 0 && dy < h)
         {
-                /* Partial overlap within one row (0 < dx < w): each row has to be copied backwards. */
-                for (row = 0; row < h; row++)
-                {
-                        coniox_fmemcpyr(dst, src, rowbytes);
-                        src += sw;
-                        dst += sw;
-                }
-        }
-        else if (dy > 0 && dy < h)
-        {
-                /* Destination below and overlapping. */
                 if (w == sw)
                 {
                         /* Full width: VRAM rows are contiguous, so the whole block is one backwards copy (dst > src). */
@@ -3803,30 +3930,33 @@ int movetext(int __left, int __top, int __right, int __bottom, int __destleft, i
                 }
                 else
                 {
-                        /* Copy bottom-up, like insline(), to read each source row before it is overwritten. A row never overlaps its own copy, so whatever dx is, each row can be moved forward. */
+                        /* Copy bottom-up to read each source row before it is overwritten. */
                         src += (h - 1) * sw;
                         dst += (h - 1) * sw;
                         for (row = 0; row < h; row++)
                         {
-                                coniox_fmemcpy(dst, src, rowbytes);
+                                coniox_rowcopy(dst, src, rowbytes, backward);
                                 src -= sw;
                                 dst -= sw;
                         }
                 }
         }
-        else if (w == sw)
-        {
-                /* Full width: contiguous rows, single block, copying forward and top-down. */
-                coniox_fmemcpy(dst, src, blockbytes);
-        }
         else
         {
-                /* All remaining cases: copying forward and top-down, reads always stay ahead of writes. */
-                for (row = 0; row < h; row++)
+                if (w == sw)
                 {
-                        coniox_fmemcpy(dst, src, rowbytes);
-                        src += sw;
-                        dst += sw;
+                        /* Full width: contiguous rows, single block, copying forward and top-down. */
+                        coniox_fmemcpy(dst, src, blockbytes);
+                }
+                else
+                {
+                        /* All remaining cases: top-down, reads always stay ahead of writes vertically. */
+                        for (row = 0; row < h; row++)
+                        {
+                                coniox_rowcopy(dst, src, rowbytes, backward);
+                                src += sw;
+                                dst += sw;
+                        }
                 }
         }
         return 1;
@@ -3888,30 +4018,44 @@ int getch(void)
         {
                 unsigned short start, end, head, scancode;
                 unsigned long lIdleTick = peekl(0x40, 0x6C) - 1UL;      /* forces idle on the first lap */
+                unsigned long lNowTick;
 
-                while (!kbhit())
+                /* Wait-point cursor sync, exactly where the BIOS branch and the old in-loop kbhit()
+                   call did it: the dirty flag can only fire here, nothing moves the logical cursor
+                   during the spin (single-threaded). */
+                coniox_flush_cursor();
+                start = coniox_kb_start;
+                end   = coniox_kb_end;
+                for (;;)
                 {
-                        unsigned long lNowTick = peekl(0x40, 0x6C);
+                        /* One check per lap with interrupts off: the head/tail words are read stable,
+                           so there is no empty-pop race at all (the IRQ can only write the tail while
+                           IF=1), and the spin carries no kbhit() call - the call re-tested ready /
+                           extended / dirty and read the head+tail words a second time on every lap. */
+                        _disable();
+                        head = peekw(0x40, 0x1A);
+                        if (head != peekw(0x40, 0x1C))
+                        {
+                                scancode = peekw(0x40, head);
+                                head += 2;
+                                if (head >= end)
+                                {
+                                        head = start;
+                                }
+                                pokew(0x40, 0x1A, head);
+                                _enable();
+                                break;
+                        }
+                        _enable();
 
-                        /* coniox_idle() only when the BDA tick changes (18.2 Hz). */
+                        /* coniox_idle() only when the BDA tick changes (18.2 Hz): the spin itself stays a plain BDA poll. */
+                        lNowTick = peekl(0x40, 0x6C);
                         if (lNowTick != lIdleTick)
                         {
                                 lIdleTick = lNowTick;
                                 coniox_idle();
                         }
                 }
-                start = coniox_kb_start;
-                end   = coniox_kb_end;
-                _disable();
-                head = peekw(0x40, 0x1A);
-                scancode = peekw(0x40, head);
-                head += 2;
-                if (head >= end)
-                {
-                        head = start;
-                }
-                pokew(0x40, 0x1A, head);
-                _enable();
 
                 if (((scancode & 0xFF) == 0) || (((scancode & 0xFF) == 0xE0) && (scancode > 0xFF)))
                 {
