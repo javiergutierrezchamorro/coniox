@@ -273,53 +273,56 @@ VERSION HISTORY
 
 5.27 - 2026/11/29
  - Fixed DOS cputs() leaving the coniox_cell cache one cell PAST the window edge when a run filled the line exactly and _wscroll was 0 (the wrap==0 branch). coniox_wrap() leaves the cursor on the edge cell (col winwidth), so the cache must step back from the one-past-the-edge cell to the edge cell itself, exactly where putch() leaves it. With the cache desynced, every later run of the same line painted one cell right of the logical cursor (and, once the drift passed the screen edge, onto the next VRAM row / off-screen) while ti.curx kept reporting the edge column. Introduced by the 5.25 wrap-delta fold: the fold is arithmetically correct for wrap==1/2 (both re-verified), but the wrapped==0 case was missed - it applies no delta, so it needs the one-cell backup the fold removed. Corrupts output on any _wscroll=0 app whose text reaches the window edge (ZEROFILL sets _wscroll=0 at startup). Verified with a host simulation harness: full-screen cell-by-cell comparison against a reference CONIO model plus a randomized op fuzz (cputs/putch/gotoxy/window/clrscr/delline/insline/gettext/puttext) across directvideo 0/1 and emulator-flagged BIOS paths; the invariant "coniox_cell == cell(curx, cury) after every public call" now holds in every configuration.
+
+5.28 - 2026/11/29
+ - DOS coniox_init() now clamps the BDA cursor position to the screen before it seeds coniox_cell. The position is read raw ((peekw(0x40,0x50) & 0xFF) + 1), so a garbage BDA (cold boot, emulator quirk) produced a coniox_cell far outside the VRAM window and the first putch() wrote there; the screen dimensions were already validated but the position was not. The Windows init has clamped its position since forever; this is the DOS counterpart, taken from the same audit that found the full-depth defects of 5.26. Cosmetic pass: normalized the indentation of eight INT-call lines (coniox_w(r).cx/ax setups) whose continuation had drifted out of their block; no code change.
 */
 
 #pragma once
 #ifndef _CONIOX_H_
 #define _CONIOX_H_
 
-#define coniox_version (527)
+#define coniox_version (528)
 #define coniox_build (__DATE__)
 
 #ifdef _MSC_VER
-	/* Visual Studio 2017 (15.0) or later */
-	#if _MSC_VER > 1900
-		#ifndef _CRT_SECURE_NO_WARNINGS
-			#define _CRT_SECURE_NO_WARNINGS
-		#endif
-		#ifndef _CRT_NONSTDC_NO_WARNINGS
-			#define _CRT_NONSTDC_NO_WARNINGS
-		#endif
-		#ifndef _SCL_SECURE_NO_WARNINGS
-			#define _SCL_SECURE_NO_WARNINGS
-		#endif
-		#ifndef _NO_CRT_STDIO_INLINE
-			#define _NO_CRT_STDIO_INLINE
-		#endif
-		#ifdef _CRT_USE_WINAPI_FAMILY_DESKTOP_APP
-			#undef _CRT_USE_WINAPI_FAMILY_DESKTOP_APP
-		#endif
-	#endif
+        /* Visual Studio 2017 (15.0) or later */
+        #if _MSC_VER > 1900
+                #ifndef _CRT_SECURE_NO_WARNINGS
+                        #define _CRT_SECURE_NO_WARNINGS
+                #endif
+                #ifndef _CRT_NONSTDC_NO_WARNINGS
+                        #define _CRT_NONSTDC_NO_WARNINGS
+                #endif
+                #ifndef _SCL_SECURE_NO_WARNINGS
+                        #define _SCL_SECURE_NO_WARNINGS
+                #endif
+                #ifndef _NO_CRT_STDIO_INLINE
+                        #define _NO_CRT_STDIO_INLINE
+                #endif
+                #ifdef _CRT_USE_WINAPI_FAMILY_DESKTOP_APP
+                        #undef _CRT_USE_WINAPI_FAMILY_DESKTOP_APP
+                #endif
+        #endif
 #else
-	#ifndef sscanf_s
-		#define sscanf_s sscanf
-	#endif
-	#ifndef swscanf_s
-		#define swscanf_s swscanf
-	#endif
+        #ifndef sscanf_s
+                #define sscanf_s sscanf
+        #endif
+        #ifndef swscanf_s
+                #define swscanf_s swscanf
+        #endif
 #endif
 
 #ifdef gettext
-	#undef gettext
+        #undef gettext
 #endif
 #ifdef puttext
-	#undef puttext
+        #undef puttext
 #endif
 
-#define PRINTFBUF_SIZE	255
-#include <stdarg.h>	/* va_list, for cvprintf */
-#include <stddef.h>	/* wchar_t in strict C (wchar_info, getwch, ...) */
+#define PRINTFBUF_SIZE  255
+#include <stdarg.h>     /* va_list, for cvprintf */
+#include <stddef.h>     /* wchar_t in strict C (wchar_info, getwch, ...) */
 
 #ifdef __cplusplus
 extern "C" {
@@ -331,89 +334,89 @@ extern "C" {
 #include <bios.h>
 
 #if defined(__TURBOC__)
-	/* Borland spells them disable()/enable(); the directvideo paths use the Watcom/MSC _disable()/_enable() names. */
-	#define _disable()	disable()
-	#define _enable()	enable()
+        /* Borland spells them disable()/enable(); the directvideo paths use the Watcom/MSC _disable()/_enable() names. */
+        #define _disable()      disable()
+        #define _enable()       enable()
 #endif
 
 
 #if defined(__WATCOMC__) && defined(__DOS__)
-	#include <i86.h>
-	unsigned char inportb(unsigned int port);
-	#pragma aux inportb  = "in  al, dx" parm nomemory [dx] value [al] modify nomemory exact [al];
-	void outportb(unsigned int port, unsigned char value);
-	#pragma aux outportb = "out dx, al" parm nomemory [dx] [al] modify nomemory exact [];
-	void outportw(unsigned int port, unsigned short value);
-	#pragma aux outportw = "out dx, ax" parm nomemory [dx] [ax] modify nomemory exact [];
+        #include <i86.h>
+        unsigned char inportb(unsigned int port);
+        #pragma aux inportb  = "in  al, dx" parm nomemory [dx] value [al] modify nomemory exact [al];
+        void outportb(unsigned int port, unsigned char value);
+        #pragma aux outportb = "out dx, al" parm nomemory [dx] [al] modify nomemory exact [];
+        void outportw(unsigned int port, unsigned short value);
+        #pragma aux outportw = "out dx, ax" parm nomemory [dx] [ax] modify nomemory exact [];
 #elif defined(__TURBOC__)
-	#define outportw	outport
+        #define outportw        outport
 #elif !defined(__DJGPP__)
-	#define outportw	outpw
+        #define outportw        outpw
 #endif
 
 #if defined(__DJGPP__)
-	#include <sys/nearptr.h>
-	#include <pc.h>
-	#define _fmemmove	memmove
-	#define _fmemcpy	memcpy
-	#define _disable disable
-	#define _enable  enable
-	#define MK_FP(seg,off) ((((seg)<<4)+(off)) + __djgpp_conventional_base)
-	#define coniox_far
+        #include <sys/nearptr.h>
+        #include <pc.h>
+        #define _fmemmove       memmove
+        #define _fmemcpy        memcpy
+        #define _disable disable
+        #define _enable  enable
+        #define MK_FP(seg,off) ((((seg)<<4)+(off)) + __djgpp_conventional_base)
+        #define coniox_far
 #elif defined(__FLAT__)
-	/* DOS extender, flat model: every pointer is a 32 bit offset, and the first MB is mapped at linear address 0 */
-	#define coniox_far
+        /* DOS extender, flat model: every pointer is a 32 bit offset, and the first MB is mapped at linear address 0 */
+        #define coniox_far
 #else
-	#define coniox_far __far
+        #define coniox_far __far
 #endif
 
 
 #ifndef MK_FP
-	#if ((defined(__FLAT__)) && (!defined(__DJGPP__)))
-		/* Flat model: a real mode segment:offset maps to the linear address seg * 16 + off */
-		#define MK_FP(seg,off) (((seg)<<4)+(off))
-	#else
-		/* Real mode: a far pointer stores the segment in its high word */
-		#define MK_FP(seg,off) ((void coniox_far *) ((((unsigned long)(seg)) << 16) | ((unsigned long)(off))))
-	#endif
+        #if ((defined(__FLAT__)) && (!defined(__DJGPP__)))
+                /* Flat model: a real mode segment:offset maps to the linear address seg * 16 + off */
+                #define MK_FP(seg,off) (((seg)<<4)+(off))
+        #else
+                /* Real mode: a far pointer stores the segment in its high word */
+                #define MK_FP(seg,off) ((void coniox_far *) ((((unsigned long)(seg)) << 16) | ((unsigned long)(off))))
+        #endif
 #endif
 
 #if !defined(__TURBOC__)
-	unsigned int inp (int port);
-	unsigned int inpw (int port);
-	unsigned long inpd (int port);
-	unsigned int outp (int port, int value);
-	unsigned long outpd (int port, unsigned long value);
-	unsigned int outpw (int port, unsigned int value);
+        unsigned int inp (int port);
+        unsigned int inpw (int port);
+        unsigned long inpd (int port);
+        unsigned int outp (int port, int value);
+        unsigned long outpd (int port, unsigned long value);
+        unsigned int outpw (int port, unsigned int value);
 
-	#define outport			outpw
-	#define outportd		outpd
-	#define inport			inpw
-	#define inportd			inpd
+        #define outport                 outpw
+        #define outportd                outpd
+        #define inport                  inpw
+        #define inportd                 inpd
 #endif
 
 
 #if ((defined(__FLAT__)) && (!defined(__DJGPP__)))
-	/* Flat model: a real mode segment:offset is the linear address seg * 16 + off */
-	#define coniox_linear(s,o)	((((unsigned long) (s)) << 4) + (unsigned long) (o))
-	#define peekb(s,o)			(*((unsigned char *) coniox_linear((s),(o))))
-	#define peekw(s,o)			(*((unsigned short *) coniox_linear((s),(o))))
-	#define peekl(s,o)			(*((unsigned long *) coniox_linear((s),(o))))
-	#define pokeb(s,o,x)		(*((unsigned char *) coniox_linear((s),(o))) = (unsigned char)(x))
-	#define pokew(s,o,x)		(*((unsigned short *) coniox_linear((s),(o))) = (unsigned short)(x))
-	#define pokel(s,o,x)		(*((unsigned long *) coniox_linear((s),(o))) = (unsigned long)(x))
+        /* Flat model: a real mode segment:offset is the linear address seg * 16 + off */
+        #define coniox_linear(s,o)      ((((unsigned long) (s)) << 4) + (unsigned long) (o))
+        #define peekb(s,o)                      (*((unsigned char *) coniox_linear((s),(o))))
+        #define peekw(s,o)                      (*((unsigned short *) coniox_linear((s),(o))))
+        #define peekl(s,o)                      (*((unsigned long *) coniox_linear((s),(o))))
+        #define pokeb(s,o,x)            (*((unsigned char *) coniox_linear((s),(o))) = (unsigned char)(x))
+        #define pokew(s,o,x)            (*((unsigned short *) coniox_linear((s),(o))) = (unsigned short)(x))
+        #define pokel(s,o,x)            (*((unsigned long *) coniox_linear((s),(o))) = (unsigned long)(x))
 #else
-	#define peekb(s,o)			(*((unsigned char coniox_far *) MK_FP((s),(o))))
-	#define peekw(s,o)			(*((unsigned short coniox_far *) MK_FP((s),(o))))
-	#define peekl(s,o)			(*((unsigned long coniox_far *) MK_FP((s),(o))))
-	#define pokeb(s,o,x)		(*((unsigned char coniox_far *) MK_FP((s),(o))) = (unsigned char)(x))
-	#define pokew(s,o,x)		(*((unsigned short coniox_far *) MK_FP((s),(o))) = (unsigned short)(x))
-	#define pokel(s,o,x)		(*((unsigned long coniox_far *) MK_FP((s),(o))) = (unsigned long)(x))
+        #define peekb(s,o)                      (*((unsigned char coniox_far *) MK_FP((s),(o))))
+        #define peekw(s,o)                      (*((unsigned short coniox_far *) MK_FP((s),(o))))
+        #define peekl(s,o)                      (*((unsigned long coniox_far *) MK_FP((s),(o))))
+        #define pokeb(s,o,x)            (*((unsigned char coniox_far *) MK_FP((s),(o))) = (unsigned char)(x))
+        #define pokew(s,o,x)            (*((unsigned short coniox_far *) MK_FP((s),(o))) = (unsigned short)(x))
+        #define pokel(s,o,x)            (*((unsigned long coniox_far *) MK_FP((s),(o))) = (unsigned long)(x))
 #endif
 #endif
 
 #if !(((__DOS__) || (__MSDOS__)))
-	#define coniox_far
+        #define coniox_far
 #endif
 
 #pragma pack(push)
@@ -425,17 +428,17 @@ Structure holding information about screen.
 */
 struct text_info
 {
-	unsigned short winleft;
-	unsigned short wintop;
-	unsigned short winright;
-	unsigned short winbottom;
-	unsigned short attribute;
-	unsigned short normattr;
-	unsigned short currmode;
-	unsigned short screenheight;
-	unsigned short screenwidth;
-	unsigned short curx;
-	unsigned short cury;
+        unsigned short winleft;
+        unsigned short wintop;
+        unsigned short winright;
+        unsigned short winbottom;
+        unsigned short attribute;
+        unsigned short normattr;
+        unsigned short currmode;
+        unsigned short screenheight;
+        unsigned short screenwidth;
+        unsigned short curx;
+        unsigned short cury;
 };
 
 /**
@@ -443,77 +446,77 @@ Colors which you can use in your application.
 */
 #if !defined(__COLORS)
 #define __COLORS
-	typedef enum _COLORS
-	{
-		BLACK,			/**< black color */
-		BLUE,			/**< blue color */
-		GREEN,			/**< green color */
-		CYAN,			/**< cyan color */
-		RED,			/**< red color */
-		MAGENTA,		/**< magenta color */
-		BROWN,			/**< brown color */
-		LIGHTGRAY,		/**< light gray color */
-		DARKGRAY,		/**< dark gray color */
-		LIGHTBLUE,		/**< light blue color */
-		LIGHTGREEN,		/**< light green color */
-		LIGHTCYAN,		/**< light cyan color */
-		LIGHTRED,		/**< light red color */
-		LIGHTMAGENTA,	/**< light magenta color */
-		YELLOW,			/**< yellow color */
-		WHITE			/**< white color */
-	} COLORS;
+        typedef enum _COLORS
+        {
+                BLACK,                  /**< black color */
+                BLUE,                   /**< blue color */
+                GREEN,                  /**< green color */
+                CYAN,                   /**< cyan color */
+                RED,                    /**< red color */
+                MAGENTA,                /**< magenta color */
+                BROWN,                  /**< brown color */
+                LIGHTGRAY,              /**< light gray color */
+                DARKGRAY,               /**< dark gray color */
+                LIGHTBLUE,              /**< light blue color */
+                LIGHTGREEN,             /**< light green color */
+                LIGHTCYAN,              /**< light cyan color */
+                LIGHTRED,               /**< light red color */
+                LIGHTMAGENTA,   /**< light magenta color */
+                YELLOW,                 /**< yellow color */
+                WHITE                   /**< white color */
+        } COLORS;
 #endif
 
-#define BLINK			128
-#define PASS_MAX		8
+#define BLINK                   128
+#define PASS_MAX                8
 
 
 
 enum text_modes
 {
-	/* DOS-compatible modes */
-	EXITMODE = -2,
-	LASTMODE = -1,
-	BW40 = 0,
-	C40 = 1,
-	BW80,
-	C80,
-	MONO = 7,
-	C4350 = 64,
-	/* New Color modes */
-	C40X14 = 8,
-	C40X21,
-	C40X28,
-	C40X43,
-	C40X50,
-	C40X60,
-	C80X14,
-	C80X21,
-	C80X28,
-	C80X43,
-	C80X50,
-	C80X60,
-	/* New Black & White modes */
-	BW40X14,
-	BW40X21,
-	BW40X28,
-	BW40X43,
-	BW40X50,
-	BW40X60,
-	BW80X14,
-	BW80X21,
-	BW80X28,
-	BW80X43,
-	BW80X50,
-	BW80X60,
-	/* New Monochrome modes */
-	MONO14,             /* Invalid VGA mode */
-	MONO21,
-	MONO28,
-	MONO43,
-	MONO50,
-	MONO60,
-	_ORIGMODE = 65      /* original mode at program startup */
+        /* DOS-compatible modes */
+        EXITMODE = -2,
+        LASTMODE = -1,
+        BW40 = 0,
+        C40 = 1,
+        BW80,
+        C80,
+        MONO = 7,
+        C4350 = 64,
+        /* New Color modes */
+        C40X14 = 8,
+        C40X21,
+        C40X28,
+        C40X43,
+        C40X50,
+        C40X60,
+        C80X14,
+        C80X21,
+        C80X28,
+        C80X43,
+        C80X50,
+        C80X60,
+        /* New Black & White modes */
+        BW40X14,
+        BW40X21,
+        BW40X28,
+        BW40X43,
+        BW40X50,
+        BW40X60,
+        BW80X14,
+        BW80X21,
+        BW80X28,
+        BW80X43,
+        BW80X50,
+        BW80X60,
+        /* New Monochrome modes */
+        MONO14,             /* Invalid VGA mode */
+        MONO21,
+        MONO28,
+        MONO43,
+        MONO50,
+        MONO60,
+        _ORIGMODE = 65      /* original mode at program startup */
 };
 
 
@@ -522,9 +525,9 @@ enum text_modes
 @name Cursor types
 Predefined cursor types. */
 /*@{*/
-#define _NOCURSOR		0			/**< no cursor */
-#define _SOLIDCURSOR	1			/**< cursor filling whole cell */
-#define _NORMALCURSOR	2			/**< cursor filling 20 percent of cell height */
+#define _NOCURSOR               0                       /**< no cursor */
+#define _SOLIDCURSOR    1                       /**< cursor filling whole cell */
+#define _NORMALCURSOR   2                       /**< cursor filling 20 percent of cell height */
 /*@}*/
 
 
@@ -535,8 +538,8 @@ Structure used by gettext/puttext.
 */
 typedef struct char_info
 {
-	unsigned char letter;	/**< character value */
-	unsigned char attr;	/**< attribute value: background in bits 4-6, blink in bit 7, foreground in bits 0-3 */
+        unsigned char letter;   /**< character value */
+        unsigned char attr;     /**< attribute value: background in bits 4-6, blink in bit 7, foreground in bits 0-3 */
 } char_info;
 
 
@@ -618,7 +621,7 @@ Copies text from memory to the text mode screen.
 puttext writes the contents of the memory area pointed to by source out to the onscreen rectangle defined by left, top, right, and bottom.
 All coordinates are absolute screen coordinates, not window-relative. The upper left corner is (1,1).
 puttext places the contents of a memory area into the defined rectangle sequentially from left to right and top to bottom.
-Each position onscreen takes 2 bytes of memory: The first byte is the 	character in the cell, and the second is the cell's video attribute. The space required for a rectangle w columns wide by h rows high is defined as	bytes = (h rows) x (w columns) x 2
+Each position onscreen takes 2 bytes of memory: The first byte is the   character in the cell, and the second is the cell's video attribute. The space required for a rectangle w columns wide by h rows high is defined as     bytes = (h rows) x (w columns) x 2
 puttext is a text mode function performing direct video output.
 @see char_info
 @see _conio_gettext
@@ -774,8 +777,8 @@ cvprintf is the va_list equivalent of cprintf, in the same way vprintf relates t
 */
 int cvprintf(const char *__format, va_list __arglist);
 
-#define _cvprintf	cvprintf
-#define vcprintf	cvprintf
+#define _cvprintf       cvprintf
+#define vcprintf        cvprintf
 
 /**
 Writes formatted output to the screen.
@@ -872,23 +875,23 @@ void delay(unsigned int ms);
 void coniox_init(const void *title);
 
 
-#define _cgets		cgets
-#define _cprintf	cprintf
-#define _cputs		cputs
-#define _cscanf		cscanf
-#define _getch		getch
+#define _cgets          cgets
+#define _cprintf        cprintf
+#define _cputs          cputs
+#define _cscanf         cscanf
+#define _getch          getch
 
 #ifdef UNICODE
-	#define _cgetws		cgetws
-	#define _getwch		getwch
-	#define _getwche	getwche
-	#define _putwch		putwch
-	#define _ungetwch	ungetwch
-	#define _cputws		cputws
-	#define _cwprintf	cwprintf
-	#define _cwscanf	cwscanf
+        #define _cgetws         cgetws
+        #define _getwch         getwch
+        #define _getwche        getwche
+        #define _putwch         putwch
+        #define _ungetwch       ungetwch
+        #define _cputws         cputws
+        #define _cwprintf       cwprintf
+        #define _cwscanf        cwscanf
 #endif
-#define gettextsize(__left, __top, __right, __bottom)	(((__right) - (__left) + 1) * ((__bottom) - (__top) + 1) * 2)
+#define gettextsize(__left, __top, __right, __bottom)   (((__right) - (__left) + 1) * ((__bottom) - (__top) + 1) * 2)
 
 
 #define KEY_SPECIAL     0x100
@@ -929,28 +932,28 @@ Structure used by getwtext/putwtext.
 */
 typedef struct wchar_info
 {
-	wchar_t letter;			/**< character value */
-	unsigned short attr;	/**< attribute value */
+        wchar_t letter;                 /**< character value */
+        unsigned short attr;    /**< attribute value */
 } wchar_info;
 
 wchar_t  getwch(void);
 
 #if (((__WIN32__) || (__WINDOWS__) || (__NT__)) || (_WIN32))
-	wchar_t  putwch(wchar_t);
+        wchar_t  putwch(wchar_t);
 #endif
 
 #if defined(UNICODE)
-	#if (((__WIN32__) || (__WINDOWS__) || (__NT__)) || (_WIN32))
-		/* The whole wchar_t family is Windows-only: DOS lacks portable swscanf/vswprintf, and only getwch() exists there. */
-		wchar_t *cgetws( wchar_t *__str );
-		int      cputws( const wchar_t *__str );
-		wchar_t  ungetwch( wchar_t );
-		wchar_t  getwche(void);
-		int cwscanf( const wchar_t *__format, ... );
-		int cwprintf( const wchar_t *__format, ... );
-		int putwtext( int __left, int __top, int __right, int __bottom, const wchar_info *__source );
-		int getwtext(int __left, int __top, int __right, int __bottom, wchar_info *__destin);
-	#endif
+        #if (((__WIN32__) || (__WINDOWS__) || (__NT__)) || (_WIN32))
+                /* The whole wchar_t family is Windows-only: DOS lacks portable swscanf/vswprintf, and only getwch() exists there. */
+                wchar_t *cgetws( wchar_t *__str );
+                int      cputws( const wchar_t *__str );
+                wchar_t  ungetwch( wchar_t );
+                wchar_t  getwche(void);
+                int cwscanf( const wchar_t *__format, ... );
+                int cwprintf( const wchar_t *__format, ... );
+                int putwtext( int __left, int __top, int __right, int __bottom, const wchar_info *__source );
+                int getwtext(int __left, int __top, int __right, int __bottom, wchar_info *__destin);
+        #endif
 #endif
 
 #pragma pack(pop)
