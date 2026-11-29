@@ -678,6 +678,14 @@ void window(int __left, int __top, int __right, int __bottom)
 	ti.wintop    = (unsigned short) __top;
 	ti.winbottom = (unsigned short) __bottom;
 	coniox_winsize();
+	/* The window origin changed, so the same logical position now maps to a different
+	   physical cell. gotoxy()'s Windows same-position fast path skips the sync when the
+	   logical position is unchanged and the cursor is not dirty: without raising the
+	   flag first, a cursor already at (1,1) stayed parked at the old window's physical
+	   cell, and with coniox_cursor_dirty == 0 no later wait point re-synced it either.
+	   gotoxy() performs the real sync and clears the flag itself; on DOS gotoxy() has
+	   no fast path, so raising the flag changes nothing there. */
+	coniox_cursor_dirty = 1;
 	gotoxy(1, 1);
 }
 
@@ -1367,6 +1375,7 @@ int cputs(const char *__str)
 	unsigned int ch;
 	int runlen, remaining;
 	unsigned long attrcell;
+	unsigned long long ab;
 	int winwidth;
 	int baseX, baseY;
 	int oldx, oldy;
@@ -1384,9 +1393,11 @@ int cputs(const char *__str)
 
 	winwidth = coniox_winwidth;
 	/* Hoisted out of the loop: ti.attribute, the org+window origin and the run's attrcell
-	   are constant for the whole call; only ti.curx/ti.cury advance. s.Y is always 1 (one
-	   row per run — runs never cross the window edge). */
+	   (and its duplicated-attrcell form ab) are constant for the whole call; only
+	   ti.curx/ti.cury advance. s.Y is always 1 (one row per run — runs never cross the
+	   window edge). */
 	attrcell = (unsigned long) ti.attribute << 16;
+	ab = (unsigned long long) attrcell | ((unsigned long long) attrcell << 32);
 	baseX = coniox_orgx + ti.winleft - 2;
 	baseY = coniox_orgy + ti.wintop - 2;
 	oldx = ti.curx;
@@ -1440,11 +1451,8 @@ int cputs(const char *__str)
 		   source C string may end mid-quad on an unmapped page). Mirrors the Watcom FLAT
 		   coniox_putrun SWAR quad path. ci is 4-byte aligned; x86 tolerates the unaligned
 		   8-byte store (precedent: coniox_putchxyattrwh fill). runlen is always even in the
-		   quad path, so runlen/2 is the qword slot index. */
+		   quad path, so runlen/2 is the qword slot index. ab is hoisted to call scope. */
 		{
-			unsigned long long ab;
-
-			ab = (unsigned long long) attrcell | ((unsigned long long) attrcell << 32);
 			while (remaining - runlen >= 4)
 			{
 				unsigned long quad, hit;
@@ -1555,6 +1563,7 @@ int cputws(const wchar_t *__str)
 	unsigned int ch;
 	int runlen, remaining;
 	unsigned long attrcell;
+	unsigned long long ab;
 	int winwidth;
 	int baseX, baseY;
 	int oldx, oldy;
@@ -1571,9 +1580,10 @@ int cputws(const wchar_t *__str)
 	coniox_ready();
 
 	winwidth = coniox_winwidth;
-	/* Hoisted out of the loop: attrcell and the org+window origin are constant for the whole call.
-	   s.Y is always 1 (one row per run). */
+	/* Hoisted out of the loop: attrcell (and its duplicated-attrcell form ab) and the
+	   org+window origin are constant for the whole call. s.Y is always 1 (one row per run). */
 	attrcell = (unsigned long) ti.attribute << 16;
+	ab = (unsigned long long) attrcell | ((unsigned long long) attrcell << 32);
 	baseX = coniox_orgx + ti.winleft - 2;
 	baseY = coniox_orgy + ti.wintop - 2;
 	oldx = ti.curx;
@@ -1629,11 +1639,9 @@ int cputws(const wchar_t *__str)
 		   two-test (high==0 AND low<=13) is required because ASCII wchars carry a 0 high byte:
 		   a single all-bytes-<=13 test would trip on every ASCII quad and never engage the
 		   fast path. ci is 4-byte aligned; x86 tolerates the unaligned 8-byte store. runlen is
-		   always even in the quad path, so runlen/2 is the qword slot index. */
+		   always even in the quad path, so runlen/2 is the qword slot index. ab is hoisted
+	   to call scope. */
 		{
-			unsigned long long ab;
-
-			ab = (unsigned long long) attrcell | ((unsigned long long) attrcell << 32);
 			while (remaining - runlen >= 4)
 			{
 				unsigned long long q;

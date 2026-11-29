@@ -334,6 +334,16 @@ VERSION HISTORY
 5.36 - 2026/11/29
  - Independent full-depth audit of both platform branches (portable, DOS directvideo/BIOS, Win32/Win64): brace balance, static reachability, cursor-dirty precision, cell-cache invariants after wrap/_wscroll=0, extended-key handling, BDA race freedom, DAC/CRTC sequences, SWAR page guards, window-geometry cache, and textmode(_ORIGMODE) restore. No functional defects remaining. Documentation and version bumped for the audit.
 
+5.37 - 2026/11/29
+ - Fixed the DPMI 0x0100/0x0101 helpers of the Watcom DOS32 build: they called int386x(0x31, ..., NULL), but int386x needs a valid SREGS (it loads the segment registers from it), so the NULL made it read them from linear address 0. DPMI takes no segment registers: int386() is used instead. This code runs the first time delline()/insline()/a scrolling LF needs the emulator probe, outside DOSBox.
+ - Fixed backspace in cgets(), cgetws() and getpass() once the typed text had wrapped to the next row or the window had scrolled: the editor kept the column and row where the input started, so the cell it erased and the position it asked gotoxy() for came from that stale origin; past the window edge gotoxy() refuses the move, so the cursor stayed in place while the length shrank and the next character left a gap. It now steps back from the cursor itself (to the last column of the previous row when it is at column 1) and erases the cell it lands on.
+ - Win32 cputs() and puttext(): the loop variables of the 4-cell passes no longer hide the COORD s of their function (C4456 at /W4).
+
+5.38 - 2026/11/29
+ - DOS cputs(): precise cursor-dirty tracking (entry/exit position compare), matching the Windows cputs()/cputws() behaviour introduced in 5.32. An empty string, a CR at column 1, an LF that scrolled or hit _wscroll=0, and _wscroll=0 edge output no longer force a gotoxy() sync at the next wait point.
+ - getch() (Win32 + DOS): the early return that hands back a pending extended-key scan code now flushes the deferred cursor first. Output issued between the matching 0 and the scan-code read could leave the physical cursor lagging; kbhit()/getch() are the natural wait points.
+ - kbhit() (Win32 + DOS): flush the deferred cursor even when a pending extended key is already queued, so apps that poll kbhit() between putch()/cputs() runs always see a synced cursor.
+
 5.39 - 2026/11/29
  - Win32 putch()/putwch() cell write: static COORD origin/onesize (no per-call COORD construction);
    putchxyattr packs CHAR_INFO as one 32-bit store (char|attr) instead of two field writes.
@@ -345,15 +355,15 @@ VERSION HISTORY
    with CX=count. Repeated spaces, box-drawing and digit runs drop from 2*N interrupts to 2*R
    (R = number of runs). Mixed text is unchanged. directvideo=1 still uses coniox_putrun SWAR.
 
-5.38 - 2026/11/29
- - DOS cputs(): precise cursor-dirty tracking (entry/exit position compare), matching the Windows cputs()/cputws() behaviour introduced in 5.32. An empty string, a CR at column 1, an LF that scrolled or hit _wscroll=0, and _wscroll=0 edge output no longer force a gotoxy() sync at the next wait point.
- - getch() (Win32 + DOS): the early return that hands back a pending extended-key scan code now flushes the deferred cursor first. Output issued between the matching 0 and the scan-code read could leave the physical cursor lagging; kbhit()/getch() are the natural wait points.
- - kbhit() (Win32 + DOS): flush the deferred cursor even when a pending extended key is already queued, so apps that poll kbhit() between putch()/cputs() runs always see a synced cursor.
-
-5.37 - 2026/11/29
- - Fixed the DPMI 0x0100/0x0101 helpers of the Watcom DOS32 build: they called int386x(0x31, ..., NULL), but int386x needs a valid SREGS (it loads the segment registers from it), so the NULL made it read them from linear address 0. DPMI takes no segment registers: int386() is used instead. This code runs the first time delline()/insline()/a scrolling LF needs the emulator probe, outside DOSBox.
- - Fixed backspace in cgets(), cgetws() and getpass() once the typed text had wrapped to the next row or the window had scrolled: the editor kept the column and row where the input started, so the cell it erased and the position it asked gotoxy() for came from that stale origin; past the window edge gotoxy() refuses the move, so the cursor stayed in place while the length shrank and the next character left a gap. It now steps back from the cursor itself (to the last column of the previous row when it is at column 1) and erases the cell it lands on.
- - Win32 cputs() and puttext(): the loop variables of the 4-cell passes no longer hide the COORD s of their function (C4456 at /W4).
+5.40 - 2026/11/29
+ - Fixed window() (portable, Windows): it raised coniox_cursor_dirty before the gotoxy(1, 1) sync.
+   The Windows fast path of gotoxy() skips the sync when the logical position is unchanged and the
+   cursor is not dirty, so a cursor already at (1, 1) stayed parked at the old window's physical
+   cell after a window() call; no later wait point re-synced it either.
+ - Win32 cputs()/cputws(): the SWAR run-write quad ab (attrcell duplicated into both halves of a
+   64-bit word) is hoisted from inside the per-run loop to function scope; attrcell is constant
+   for the whole call, so the duplicate-and-load work runs once per call instead of once per run.
+ - History reordered chronologically (the 5.37/5.38/5.39 entries were listed out of order).
 */
 
 
@@ -361,7 +371,7 @@ VERSION HISTORY
 #ifndef _CONIOX_H_
 #define _CONIOX_H_
 
-#define coniox_version (539)
+#define coniox_version (540)
 #define coniox_build (__DATE__)
 
 #ifdef _MSC_VER
