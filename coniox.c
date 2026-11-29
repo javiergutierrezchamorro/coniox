@@ -809,12 +809,12 @@ int putch(int __c)
                         if (wrapped == 1)
                         {
                                 coniox_celladd(coniox_cell, ti.screenwidth - winwidth + 1);
-                                coniox_cursor_dirty = 1;        /* scrolled: cursor at the new line start */
+                                coniox_cursor_dirty = 1;        /* wrapped to column 1 of the next row */
                         }
                         else if (wrapped == 2)
                         {
                                 coniox_celladd(coniox_cell, 1 - winwidth);
-                                coniox_cursor_dirty = 1;        /* wrapped to the next line */
+                                coniox_cursor_dirty = 1;        /* scrolled: cursor at column 1 of the last row */
                         }
                         /* wrapped == 0 (_wscroll=0): the cursor stays on the edge cell, so the hardware
                            cursor (if synced) is already there and the dirty flag must not flip — otherwise
@@ -2581,7 +2581,7 @@ void delay(unsigned int ms)
 
 static void coniox_idle(void);
 static int coniox_get_is_emulator(void);
-static int coniox_emulator(void);
+static coniox_inline int coniox_emulator(void);
 static int coniox_detect_dosbox_vesa(void);
 #if (defined(__DJGPP__)) || (defined(__FLAT__))
 static int coniox_dpmi_alloc_dos(unsigned int bytes, unsigned int *seg, unsigned int *sel);
@@ -3218,7 +3218,10 @@ static int coniox_get_is_emulator(void)
 
 
 /* ----------------------------------------------------------------------------------------------------------------- */
-static int coniox_emulator(void)
+/* coniox_inline: delline()/insline() consult the cached probe on every call, and coniox_scrollup()
+   calls delline() on every scrolling LF / edge wrap; inlined, the cached-global return folds into
+   one load+test in the caller instead of a call+ret. */
+static coniox_inline int coniox_emulator(void)
 {
         if (coniox_is_emulator < 0)
         {
@@ -4017,6 +4020,7 @@ int getch(void)
         if (directvideo)
         {
                 unsigned short start, end, head, scancode;
+                unsigned long q;
                 unsigned long lIdleTick = peekl(0x40, 0x6C) - 1UL;      /* forces idle on the first lap */
                 unsigned long lNowTick;
 
@@ -4033,8 +4037,13 @@ int getch(void)
                            IF=1), and the spin carries no kbhit() call - the call re-tested ready /
                            extended / dirty and read the head+tail words a second time on every lap. */
                         _disable();
-                        head = peekw(0x40, 0x1A);
-                        if (head != peekw(0x40, 0x1C))
+                        /* Head (0040:001A) and tail (0040:001C) come out of one far dword read, the
+                           same fused read kbhit() uses: one far pointer setup per spin lap instead
+                           of two. Under IF=0 the dword is stable, so this is still the 5.34
+                           one-check-per-lap algorithm, byte for byte. */
+                        q = peekl(0x40, 0x1A);
+                        head = (unsigned short) q;
+                        if (head != (unsigned short) (q >> 16))
                         {
                                 scancode = peekw(0x40, head);
                                 head += 2;
@@ -4093,6 +4102,7 @@ int ungetch(int __ch)
         if (directvideo)
         {
                 unsigned short start, end, head, tail, new_tail;
+                unsigned long q;
 
                 start = coniox_kb_start;
                 end   = coniox_kb_end;
@@ -4103,8 +4113,9 @@ int ungetch(int __ch)
                         "Thank you". Append at the BIOS keyboard buffer tail to match the
                         Windows behaviour. */
                 _disable();
-                head = peekw(0x40, 0x1A);
-                tail = peekw(0x40, 0x1C);
+                q = peekl(0x40, 0x1A);  /* head + tail in one far read, as in getch() and kbhit() */
+                head = (unsigned short) q;
+                tail = (unsigned short) (q >> 16);
                 new_tail = tail + 2;
                 if (new_tail >= end)
                 {

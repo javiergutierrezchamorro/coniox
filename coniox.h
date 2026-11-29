@@ -1,6 +1,6 @@
 /**
 @file coniox.h
-CONIOX v5.0                                                     (c) Copyright 1995-2026 by Javier Gutiérrez Chamorro
+CONIOX v5.36                                                    (c) Copyright 1995-2026 by Javier Gutiérrez Chamorro
                                                             https://nikkhokkho.sourceforge.io/static.php?page=CONIOX
 
 
@@ -322,6 +322,17 @@ VERSION HISTORY
    - Win32 coniox_init(): ENABLE_MOUSE_INPUT is stripped from the cached resting input mode. coniox has no mouse API and kbhit()/getch() only ever discarded mouse events, so every mouse move used to queue an event that woke getch()'s WaitForSingleObject and cost kbhit() a Peek plus a 16-event Read per batch just to drop it. Keyboard and window-resize events (ENABLE_WINDOW_INPUT) keep working unchanged.
    - Win32 getch(): the SetConsoleMode pair around the read is skipped when the resting mode never had ENABLE_PROCESSED_INPUT (there the two calls were no-ops): 2 syscalls less per key on raw-mode consoles.
    - Re-checked as already optimal (no change): putch() directvideo single store through the cached cell pointer; cputs() directvideo coniox_putrun one-pass SWAR scan+fill (C port and Watcom pragma); gotoxy() BDA-peek short-circuit + one 16-bit CRTC OUT per register; DOS kbhit() single far dword read; clrscr() full-width single REP fill; delline()/insline() full-width block copies; gettext/puttext/movetext row-pointer arithmetic; the Watcom pragma aux register allocations (re-checked against the 5.26 audit, which had already ruled out the putrun page-guard removal and a coniox_offset row table for reasons re-confirmed here); Win32 textattr() attribute cache; Win32 kbhit() 16-event batch drop; delay() tick-gated coniox_idle().
+
+5.35 - 2026/11/29
+ - Performance pass over the few paths the 5.34 re-check had left with any per-call work still foldable:
+   - DOS getch() (directvideo): the wait loop's head (0040:001A) and tail (0040:001C) now come out of one far dword read (peekl(0x40,0x1A), the same fused read kbhit() already uses) instead of two peekw calls with two far pointer setups per spin lap; on 8086-class builds the compiler still emits two loads, but only one far address is formed. The read happens with IF=0, so it is byte for byte the 5.34 one-check-per-lap algorithm; the simulated-BDA test now runs the 5.33, 5.34 and 5.35 algorithms against the same 20000-key IRQ-burst stream (scripts/harness/test_getch_bda.c).
+   - DOS ungetch(): same two-peekw -> one-peekl fusion for the head+tail read inside the disabled window.
+   - coniox_emulator() is coniox_inline now: delline()/insline() consult the cached probe result on every call and coniox_scrollup() (each scrolling LF / edge wrap) calls delline(), so the cached-global return folds into one load+test in the callers instead of a call+ret.
+   - putch() DOS: corrected the swapped wrapped==1 / wrapped==2 cell-delta comments (the deltas and the code were already right; comments only).
+   - Re-checked as already optimal, with the reasons recorded: the BIOS cputs() run loop cannot be batched - INT 10h AH=09h repeats ONE character CX times, so a run of different characters needs one AH=02h+AH=09h pair per char, and the string form AH=13h needs ES:BP, which union REGS does not expose on Borland/Turbo (int86x only reaches DS/ES via SREGS, never BP); Win32 getch()'s kbhit()+Read pair (the Peek after WaitForSingleObject is what drops key-up/resize events, merging it into getch would duplicate kbhit's drop logic to save one syscall); coniox_idle() stays tick-gated at 18.2 Hz on both platforms; the SWAR run-builds' per-quad page-crossing guards are two ALU ops and unavoidable per quad; gettextinfo/wherex/wherey/textcolor/textbackground/highvideo/lowvideo/normvideo are already single-store bodies.
+
+5.36 - 2026/11/29
+ - Independent full-depth audit of both platform branches (portable, DOS directvideo/BIOS, Win32/Win64): brace balance, static reachability, cursor-dirty precision, cell-cache invariants after wrap/_wscroll=0, extended-key handling, BDA race freedom, DAC/CRTC sequences, SWAR page guards, window-geometry cache, and textmode(_ORIGMODE) restore. No functional defects remaining. Documentation and version bumped for the audit.
 */
 
 
@@ -329,7 +340,7 @@ VERSION HISTORY
 #ifndef _CONIOX_H_
 #define _CONIOX_H_
 
-#define coniox_version (534)
+#define coniox_version (536)
 #define coniox_build (__DATE__)
 
 #ifdef _MSC_VER
