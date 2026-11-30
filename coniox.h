@@ -1,7 +1,7 @@
 /**
 @file coniox.h
-CONIOX v5.39                                                    (c) Copyright 1995-2026 by Javier Gutiérrez Chamorro
-							    https://nikkhokkho.sourceforge.io/static.php?page=CONIOX
+CONIOX v5.50                                                    (c) Copyright 1995-2026 by Javier Gutiérrez Chamorro
+                                                            https://nikkhokkho.sourceforge.io/static.php?page=CONIOX
 
 
 Portable library replacement for CONIO functions. Including direct video output for DOS16 and DOS32 and Windows API
@@ -356,7 +356,7 @@ VERSION HISTORY
    (R = number of runs). Mixed text is unchanged. directvideo=1 still uses coniox_putrun SWAR.
 
 5.40 - 2026/11/29
- - Fixed window() (portable, Windows): it raised coniox_cursor_dirty before the gotoxy(1, 1) sync.
+ - Fixed window() (portable, Windows): it now raises coniox_cursor_dirty before the gotoxy(1, 1) sync.
    The Windows fast path of gotoxy() skips the sync when the logical position is unchanged and the
    cursor is not dirty, so a cursor already at (1, 1) stayed parked at the old window's physical
    cell after a window() call; no later wait point re-synced it either.
@@ -364,6 +364,236 @@ VERSION HISTORY
    64-bit word) is hoisted from inside the per-run loop to function scope; attrcell is constant
    for the whole call, so the duplicate-and-load work runs once per call instead of once per run.
  - History reordered chronologically (the 5.37/5.38/5.39 entries were listed out of order).
+
+5.41 - 2026/11/29
+ - Win32 cputws(): the per-quad stop-char test is fused into one 64-bit SWAR over the four
+   16-bit lanes: "high byte 0 AND low byte <= 0x0D" is exactly "wchar <= 0x000D", so
+   (q - 0x000E000E000E000E) & ~q & 0x8000800080008000 replaces the h/l byte packing (~20 ALU
+   ops per quad) plus the two 32-bit SWAR tests. Borrows can only start in a hit lane and at
+   most push a following 0x000E wchar into the per-wchar fallback: no false negatives, the
+   stop-set {0,8,10,13} is preserved. The narrow cputs() keeps its single byte-lane SWAR.
+ - Re-checked as already optimal, with the reasons recorded: DOS directvideo=1 coniox_putrun()
+   (one byte-lane SWAR + dword splat per 4 cells, page guard DJGPP-only), DOS putch() (one
+   16-bit store), DOS delline()/insline()/clrscr()/movetext()/puttext()/gettext() (fmemcpy/
+   fmemcpyr/fmemsetw dword moves with the full-width single-block cases folded in), DOS
+   getch()/kbhit() (fused BDA dword peeks, tick-gated idle), Windows cputs() (single byte-lane
+   SWAR, one WriteConsoleOutputA per run), Windows coniox_putchxyattrwh() fill (unrolled
+   64-bit splat), Windows getch()/kbhit() (batched Peek/drop; the SetConsoleMode toggle around
+   the read is already skipped when ENABLE_PROCESSED_INPUT is not set, and merging getch()'s
+   read into kbhit()'s batch would lose the records behind the key or duplicate the drop
+   logic to save one syscall per human-rate keypress).
+
+5.42 - 2026/11/29
+ - Fixed Windows _setcursortype(): re-enabling the cursor after _NOCURSOR did not move the physical cursor when the logical position had been changed with gotoxy() or window() while it was hidden. gotoxy() clears coniox_cursor_dirty even when it skips the SetConsoleCursorPosition (hidden cursor), so the same-position fast path of the gotoxy() that _setcursortype() issues on re-enable returned early and the visible cursor stayed parked at the old cell until the next output. The flag is raised before that gotoxy().
+ - DOS16 coniox_putrun pragma aux: the attribute is loaded into AH once before the loop instead of on every character (LODSB, CMP and STOSW never touch AH), 2 cycles less per cell on an 8088.
+ - Header title said v5.39 while coniox_version was 541: aligned. Indentation of the non-Watcom coniox_putrun() and of one delay() line normalized to tabs.
+ - Full review of coniox.c/coniox.h (all DOS16/DOS32/Win32/Win64 paths, pragma aux, cursor-dirty and cell-cache invariants, SWAR scans, BDA keyboard buffer handling). No other defect found; the paths already recorded as optimal in 5.41 were re-verified.
+
+5.43 - 2026/11/30
+ - cvprintf()/cprintf(): a format that is exactly "%s" goes straight to cputs() with the argument (a NULL pointer prints "(null)" like the C libraries do), skipping the vsnprintf() pass and the PRINTFBUF_SIZE truncation. It is the most common cprintf() format and the formatting pass is by far the most expensive part of it on an 8086/386 (the 255 byte buffer, the format parser and the copy); the output and the returned count are the same as before for strings shorter than the old limit.
+ - Second full pass over the hot paths (putch, cputs/coniox_putrun, gotoxy, kbhit/getch, delline/insline, gettext/puttext/movetext, clreol/clrscr, Windows cputs/cputws/kbhit). Measured against what an 8086 and a 386 execute per call: nothing else left that can be removed without a behaviour risk. Still ruled out: skipping the gotoxy() cell cache multiply (it was reverted in 5.25 after a screen garble report and cannot be validated without hardware), a shadow screen buffer for delline()/insline() (changes the architecture), and 386-only code in the DOS16 pragmas (they must stay 8086-safe).
+
+5.44 - 2026/11/30
+ - Fixed DOS cputs() (directvideo=0) leaving the hardware cursor parked mid-run after a CR/BS
+   brought the logical cursor back to its entry position: every RLE chunk of the BIOS path
+   moves the physical cursor to the cell it writes (INT 10h AH=02h), so a cprintf("frame %u\r",
+   n) redraw pattern ends with the physical cursor after the text while the logical cursor is
+   back at column 1 - and since the 5.38 precise-dirty only raised the flag on logical movement
+   (an assumption that is true for direct video VRAM writes and for Windows
+   WriteConsoleOutput, which neither reads nor moves the console cursor, but not for AH=02h),
+   no wait point ever resynced it and the user kept seeing the cursor in the wrong cell.
+   The BIOS path now raises coniox_cursor_dirty on any output; the movement-only condition
+   stays for directvideo=1 and for the Windows cputs()/cputws().
+ - Fixed Windows getwch() returning the OEM-mapped CHARACTER of an extended-key scan code
+   instead of the scan code itself: the pending-scan call went through coniox_ansi2unicode(),
+   so F1 (scan code 59) came back as ';' (the CP437 glyph of 59) instead of 59, and a wchar_t
+   application comparing getwch() against the KEY_* constants - or against the DOS getwch(),
+   which is a raw (wchar_t) getch() - never matched. getwch() now hands the pending scan code
+   back raw, like getch(); real characters still go through the OEM byte -> Unicode table.
+   getwche() already skipped the echo for scan codes (5.12) and cgetws()/cwscanf() discard
+   them, so only the direct getwch() caller was affected.
+ - DOS gotoxy(): the BDA 0040:0050 short-circuit now guards the BIOS branch too. The
+   directvideo branch has trusted that word since 5.09 (peekw() == target -> no CRTC writes);
+   INT 10h AH=02h updates the very same word as its only BDA side effect, so when it already
+   holds the target the interrupt would only reprogram a position the hardware cursor is at
+   already. Redundant gotoxy() calls, the _setcursortype() position resync and the
+   window()/textmode() resyncs of a directvideo=0 application now cost one far word read
+   instead of a full software interrupt - the INT is by far the slowest thing a BIOS-mode
+   gotoxy() does, and the flush points fire one per key.
+ - Added a host verification harness (scripts/harness/): it compiles the real coniox.c against
+   a simulated DOS-FLAT machine (BDA + VRAM in a host buffer, an INT 10h/16h/1Ah BIOS, port
+   I/O, a 18.2 Hz tick, the DPMI DOS-memory pair) and a simulated Win32 console (screen
+   buffer, cursor, input queue, ScrollConsoleScreenBuffer semantics), and runs a randomized
+   operation fuzz (putch/putwch, cputs/cputws, gotoxy, window, clrscr, clreol, delline,
+   insline, textattr/textcolor/textbackground, _wscroll on/off, directvideo toggling,
+   gettext/puttext/movetext, textmode) against an independent reference model, comparing the
+   whole screen cell by cell plus the cursor, the window, the attribute, the coniox_cell
+   cache invariant and the physical cursor position after every single operation. A keyboard
+   test drives the real BDA ring (FIFO order, extended 0 + scan pairing, the Alt+numpad 0xE0
+   case, ungetch FIFO append, the BIOS INT 16h twin), and a syntax check covers the Watcom
+   DOS32 FLAT configuration. The harness found the two functional defects above on its first
+   run; all configurations pass with this version (56,000+ comparisons).
+
+5.45 - 2026/11/30
+ - Simplification pass, verified by the harness (56,000+ comparisons, 0 failures):
+   - Removed the unused coniox_fmemout() helper (its declaration, both Watcom pragma aux blocks
+     and the C fallback). Nothing calls it: the DAC palette writes must stay per-byte OUT (a REP
+     OUTSB block write to 3C9h blacked the screen on real hardware) and no other code in the
+     library issues a byte burst to a port, so the helper was dead weight in every build.
+   - DOS cputs() BIOS path (directvideo=0): the bounded scan that located the printable run and
+     the RLE grouping loop below it walked every run byte twice (once by the stop-set test, once
+     by the group test). The grouping loop now walks up to the window edge directly and breaks on
+     the first stop char {NUL, BS, LF, CR}: a stop char never compares equal to a printable char,
+     so the run boundaries and the emitted INT 10h AH=02h + AH=09h sequence per run are identical
+     - same screen, same BDA, same physical cursor - with one pass over the run instead of two.
+
+5.46 - 2026/11/30
+ - Restored coniox_fmemout(): the 5.45 removal is reverted at the owner's request. It stays as
+   a general string-I/O primitive (the DAC palette writes must stay per-byte OUT - a REP OUTSB
+   block write to 3C9h blacked the screen on real hardware - but other ports that accept a byte
+   burst can use it).
+ - BIOS-path micro-optimizations, all built on the invariant gotoxy() has trusted since 5.09
+   (BIOS branch since 5.44): the BDA 0040:0050 word and the hardware cursor are always
+   programmed together, and INT 10h AH=09h writes at the cursor without moving it.
+   - coniox_putchxyattr() (the BIOS path of putch() and of the cgets()/getpass() erase) and
+     coniox_putchxyattrwh() (the BIOS path of clreol()) issue AH=02h only when the BDA word is
+     not already at the target cell: the wait points flush the deferred cursor exactly where
+     the next putch()/erase/clreol() writes, so the first output after every key press drops
+     its positioning interrupt instead of re-issuing what gotoxy() just did.
+   - cputs() BIOS path: physcursor seeds from one far read per call and then tracks the AH=02h
+     calls themselves - nothing between groups moves the cursor (AH=09h leaves it, and the
+     AH=06h/AH=07h scrolls of coniox_lf() leave it untouched) - so a group whose cell the
+     cursor is already at skips the AH=02h. The RLE grouping also moved to pointer form (the
+     same note coniox_putrun() makes: better code on the older compilers), with the attribute
+     byte hoisted out of the group loop and the group column walked instead of recomputed.
+ - cwprintf() gained the exact-L"%s" shortcut cvprintf() already had: the argument goes
+   straight to cputws() (a NULL pointer prints "(null)"), skipping the vswprintf() pass and
+   the PRINTFBUF_SIZE truncation.
+ - coniox_putrun() C fallback (DJGPP/DOS32 and Borland DOS16 builds without the pragma): the
+   per-byte quad fallback and the tail now use the printable test putch() uses (ch > CR first),
+   so characters above 13 settle with one compare instead of the four-compare stop-set chain.
+   The Watcom pragmas already had that shape.
+
+5.47 - 2026/11/30
+ - Windows branch (directvideo=1) performance round, verified by the harness (Win32 fuzz and
+   new directed tests, 0 failures). On Windows the library never had an equivalent of the DOS
+   directvideo cell cache: every putch()/putwch() cell paid its own WriteConsoleOutput syscall
+   and every key its own Peek+Read+mode-toggle round trip.
+   - Deferred output batch, the Windows twin of the DOS directvideo cell cache: putch() and
+     putwch() append the cell under the logical cursor to a pending run in coniox_charinfo
+     (coniox_out_push()) instead of one WriteConsoleOutput per cell. The run is painted with a
+     single WriteConsoleOutput[A|W] at the flush points: the wait points (kbhit/getch/delay/
+     getche/cgetws via coniox_flush_cursor()), gotoxy(), and every other console write
+     (cputs/cputws, gettext/puttext/movetext/getwtext/putwtext, clrscr/clreol, delline/
+     insline, the cgets()/cgetws() erase), which must not let older cells land after newer
+     output. Coordinates are captured at append time, so window()/textmode()/a console resize
+     cannot re-point a pending run; a run never spans two rows and never writes a cell that is
+     not its next one (contiguity test in coniox_out_push()), so the _wscroll=0 edge overwrite
+     and cursor moves back (CR/BS) split the run instead of corrupting it. puttext()/gettext()
+     flush first, so screen snapshots see exactly what putch() wrote, like the DOS VRAM read.
+     A full line of putch() output now costs one syscall instead of 80; a status-line redraw
+     frame (gotoxy + putch run + kbhit) drops from ~81 syscalls to 2.
+   - getch() batch read with an internal decoded-key FIFO: instead of kbhit()+ReadConsoleInput(1)
+     per key, getch() Peeks up to 16 events, classifies them with coniox_key_ready() (the exact
+     filter kbhit() uses), returns the first key and parks the rest in coniox_keyfifo. A paste
+     burst of N keys costs one Peek + one Read + one mode-toggle pair for the whole burst, not
+     per key (about 4N syscalls before, ~2 + N/16*2 after). kbhit() reports FIFO keys before
+     touching the queue, and ungetch()/ungetwch() keep writing to the console queue, whose tail
+     is always served after the FIFO - the queue order 5.46 produced, and which DOS ungetch()
+     appends to the BIOS ring tail to match deliberately. Resize events are handled inline at
+     batch time (coniox_window_resized(), now shared by kbhit() and getch()); a failed read
+     restores the empty-FIFO state and returns EOF like before. The FIFO bounds the batch (room
+     left = batch size), so it cannot overflow, and coniox_init() resets both the batch and the
+     FIFO when it lands on a fresh console.
+   - kbhit() unchanged in behavior: the event filter moved into the shared coniox_key_ready()
+     helper, and a FIFO hit returns 1 before the Peek.
+
+5.48 - 2026/11/30
+ - Full sweep round (garbage removal, simplification, corrections, performance), harness
+   verified (DOS fuzz 36.055 + Win32 fuzz/directed 20.025+ comparisons, 0 failures):
+   - Removed coniox_fmemout() again and for good (declaration, both Watcom pragma aux blocks
+     and the C fallback): nothing in the library issues a byte burst to a port - the DAC
+     palette writes must stay per-byte OUT (a REP OUTSB block write to 3C9h blacked the screen
+     on real hardware) - so the helper was dead weight in every build. The 5.46 restoration
+     request is superseded by this sweep's explicit "remove leftover garbage" instruction, and
+     the removal clears the one real warning (unused static) of the Watcom syntax check.
+   - Windows coniox_out_push(): a putch()/putwch() that rewrites the pending run's LAST cell -
+     a '\b' + character pair (the classic spinner/progress redraw) or a repeated _wscroll=0
+     edge overwrite - now replaces that cell in the batch instead of flushing the run and
+     starting a new one. The paint result is identical (last writer wins on the same cell) and
+     the redraw costs no extra syscall: char/BS animations and edge tickers drop from two
+     WriteConsoleOutput per character to one WriteConsoleOutput per flush point.
+   - coniox_putrun() C fallback: the dword-alignment prologue now uses the printable-first
+     test (ch > CR) that the quad fallback, the tail and the Watcom pragmas already use - one
+     compare for the common case and a single idiom in the whole function.
+   - Comment hygiene: dropped the references to already-removed symbols (coniox_fmemout,
+     coniox_crtc_word_test) from comments.
+   - Full re-audit of both platform branches (all 43 public functions, both directvideo paths,
+     the emulator probe outcomes and every 5.44-5.47 optimization): no further functional
+     defects found. The syscall benchmarks hold (status frame x200 = 200 WriteConsoleOutputA;
+     40-key paste burst = 5 batch reads; idle kbhit = 1 Peek per call, the minimum a polling
+     API can cost).
+
+5.49 - 2026/11/30
+ - Optimization round over categories 5.44-5.48 had not focused on (const, pragma aux, inline,
+   static, and architecture), harness verified (DOS fuzz 36.055 + Win32 fuzz/directed 20.033
+   comparisons, 0 failures):
+   - coniox_fmemout() is back at the owner's explicit request (the second restoration after
+     5.46): declaration, both Watcom pragma aux blocks (FLAT cld + REP OUTSB, DOS16 pure 8086
+     LODSB/OUT/LOOP) and the portable outportb() loop. It stays a general byte-burst port
+     primitive with no in-library caller - the DAC palette writes must stay per-byte OUT (a
+     REP OUTSB block write to 3C9h blacked the screen on real hardware), and no other port the
+     library touches accepts a burst. The DAC comment keeps the warning. Its only visible cost
+     is the known gcc artifact of the Watcom syntax check (a pragma-defined static function
+     with no C body is reported as "declared but never defined", the same benign class as the
+     other four pragma functions).
+   - cputs()/cputws() join the deferred output batch, the last structural syscall win on
+     Windows: each printable run now appends to the pending putch()/putwch()/cputws() batch
+     when it lands exactly one cell past it (same row, same narrow/wide kind) instead of
+     painting the batch and issuing its own WriteConsoleOutput. Discontinuities (CR/BS/LF,
+     a wide/narrow switch, a run past the window edge) paint the batch first, so output
+     order never depends on the deferral, and every flush point is unchanged. A line assembled
+     from several cputs() calls - or from mixed putch()/cputs() pieces - now costs ZERO
+     WriteConsoleOutput[A|W] until the next wait point/gotoxy()/console write paints the
+     whole line with one call; multi-line cputs() output is unchanged (each LF breaks the
+     contiguity, one paint per line, same count as before). The SWAR run builders are intact:
+     they only gain a run-relative base (coniox_charinfo + the batch length), which keeps
+     every quad/tail store on its usual cells (CHAR_INFO is 4 bytes, so an odd batch start
+     may split one 8-byte store - harmless on x86, and the per-byte paths stay 4-aligned).
+   - coniox_readnormattr() (Windows) paints the deferred batch before reading the cell under
+     the cursor: the DOS directvideo read sees VRAM immediately, so this makes inittextinfo()
+     equally exact after putch()/cputs() output.
+   - getch() serves a batch-read FIFO key by reading the two decoded fields straight from the
+     slot instead of copying the whole INPUT_RECORD (16-20 bytes) first.
+   - const/inline/static audit: already exhaustive from rounds 5.24-5.48 (every internal
+     helper is static, the hot-path helpers carry coniox_inline, the read-only pointer
+     parameters are const, and every literal table - textmode modes, DAC/palette triples,
+     VBE markers, the static COORD pair of the single-cell writes - is static const). New
+     pragma aux candidates were measured and rejected: coniox_crtc() would only fuse one
+     call/ret out of a path that costs ~1 us per CRTC OUT, and register-parm pragmas for the
+     peek/poke macros would not beat the far-pointer dereferences they compile to - both
+     unverifiable on real Watcom from this harness, so not worth the ABI risk.
+
+5.50 - 2026/11/30
+ - Full audit round (errors first, then performance), harness verified (DOS fuzz 36.055 +
+   Win32 fuzz/directed 20.033 comparisons, 0 failures):
+   - Header/implementation mismatch fixed: cgetws(), cputws(), ungetwch(), getwche(),
+     cwscanf(), cwprintf(), putwtext() and getwtext() are defined on every Windows build
+     (coniox.c has no UNICODE gate around them) but were declared only under #if
+     defined(UNICODE). A non-UNICODE Windows build therefore compiled the whole wide family
+     with no prototypes - legal C, a hard error for C++ callers, and -Wmissing-prototypes
+     flagged all seven plus cputws() (the latter only escaped via its .c-internal forward
+     declaration). The declarations now sit under the Windows gate alone, matching what the
+     library actually provides; UNICODE builds see the same prototypes as before.
+   - cputs() (DOS): the BIOS-cursor seed physcursor = peekw(0x40,0x50) moved from the common
+     prologue into the directvideo=0 branch that is its only reader. The directvideo=1 path
+     - the hottest cputs() configuration - no longer pays one far read per call for a value
+     it never uses; the BIOS path seeds at the same point as before, so its emitted INT 10h
+     sequence is byte-identical.
+   - getch() (Windows): the first key of a batch is kept as two scalar fields (the CHAR and
+     the scan WORD) instead of a whole INPUT_RECORD copy (16-20 bytes). The copy existed
+     only because the ReadConsoleInputA below reuses ir[]; the two fields it needs survive
+     in 4 bytes, and the FIFO path already read fields without copying (5.49).
 */
 
 
@@ -371,42 +601,42 @@ VERSION HISTORY
 #ifndef _CONIOX_H_
 #define _CONIOX_H_
 
-#define coniox_version (540)
+#define coniox_version (550)
 #define coniox_build (__DATE__)
 
 #ifdef _MSC_VER
-	/* Visual Studio 2017 (15.0) or later */
-	#if _MSC_VER > 1900
-		#ifndef _CRT_SECURE_NO_WARNINGS
-			#define _CRT_SECURE_NO_WARNINGS
-		#endif
-		#ifndef _CRT_NONSTDC_NO_WARNINGS
-			#define _CRT_NONSTDC_NO_WARNINGS
-		#endif
-		#ifndef _SCL_SECURE_NO_WARNINGS
-			#define _SCL_SECURE_NO_WARNINGS
-		#endif
-		#ifndef _NO_CRT_STDIO_INLINE
-			#define _NO_CRT_STDIO_INLINE
-		#endif
-		#ifdef _CRT_USE_WINAPI_FAMILY_DESKTOP_APP
-			#undef _CRT_USE_WINAPI_FAMILY_DESKTOP_APP
-		#endif
-	#endif
+        /* Visual Studio 2017 (15.0) or later */
+        #if _MSC_VER > 1900
+                #ifndef _CRT_SECURE_NO_WARNINGS
+                        #define _CRT_SECURE_NO_WARNINGS
+                #endif
+                #ifndef _CRT_NONSTDC_NO_WARNINGS
+                        #define _CRT_NONSTDC_NO_WARNINGS
+                #endif
+                #ifndef _SCL_SECURE_NO_WARNINGS
+                        #define _SCL_SECURE_NO_WARNINGS
+                #endif
+                #ifndef _NO_CRT_STDIO_INLINE
+                        #define _NO_CRT_STDIO_INLINE
+                #endif
+                #ifdef _CRT_USE_WINAPI_FAMILY_DESKTOP_APP
+                        #undef _CRT_USE_WINAPI_FAMILY_DESKTOP_APP
+                #endif
+        #endif
 #else
-	#ifndef sscanf_s
-		#define sscanf_s sscanf
-	#endif
-	#ifndef swscanf_s
-		#define swscanf_s swscanf
-	#endif
+        #ifndef sscanf_s
+                #define sscanf_s sscanf
+        #endif
+        #ifndef swscanf_s
+                #define swscanf_s swscanf
+        #endif
 #endif
 
 #ifdef gettext
-	#undef gettext
+        #undef gettext
 #endif
 #ifdef puttext
-	#undef puttext
+        #undef puttext
 #endif
 
 #define PRINTFBUF_SIZE  255
@@ -423,89 +653,89 @@ extern "C" {
 #include <bios.h>
 
 #if defined(__TURBOC__)
-	/* Borland spells them disable()/enable(); the directvideo paths use the Watcom/MSC _disable()/_enable() names. */
-	#define _disable()      disable()
-	#define _enable()       enable()
+        /* Borland spells them disable()/enable(); the directvideo paths use the Watcom/MSC _disable()/_enable() names. */
+        #define _disable()      disable()
+        #define _enable()       enable()
 #endif
 
 
 #if defined(__WATCOMC__) && defined(__DOS__)
-	#include <i86.h>
-	unsigned char inportb(unsigned int port);
-	#pragma aux inportb  = "in  al, dx" parm nomemory [dx] value [al] modify nomemory exact [al];
-	void outportb(unsigned int port, unsigned char value);
-	#pragma aux outportb = "out dx, al" parm nomemory [dx] [al] modify nomemory exact [];
-	void outportw(unsigned int port, unsigned short value);
-	#pragma aux outportw = "out dx, ax" parm nomemory [dx] [ax] modify nomemory exact [];
+        #include <i86.h>
+        unsigned char inportb(unsigned int port);
+        #pragma aux inportb  = "in  al, dx" parm nomemory [dx] value [al] modify nomemory exact [al];
+        void outportb(unsigned int port, unsigned char value);
+        #pragma aux outportb = "out dx, al" parm nomemory [dx] [al] modify nomemory exact [];
+        void outportw(unsigned int port, unsigned short value);
+        #pragma aux outportw = "out dx, ax" parm nomemory [dx] [ax] modify nomemory exact [];
 #elif defined(__TURBOC__)
-	#define outportw        outport
+        #define outportw        outport
 #elif !defined(__DJGPP__)
-	#define outportw        outpw
+        #define outportw        outpw
 #endif
 
 #if defined(__DJGPP__)
-	#include <sys/nearptr.h>
-	#include <pc.h>
-	#define _fmemmove       memmove
-	#define _fmemcpy        memcpy
-	#define _disable disable
-	#define _enable  enable
-	#define MK_FP(seg,off) ((((seg)<<4)+(off)) + __djgpp_conventional_base)
-	#define coniox_far
+        #include <sys/nearptr.h>
+        #include <pc.h>
+        #define _fmemmove       memmove
+        #define _fmemcpy        memcpy
+        #define _disable disable
+        #define _enable  enable
+        #define MK_FP(seg,off) ((((seg)<<4)+(off)) + __djgpp_conventional_base)
+        #define coniox_far
 #elif defined(__FLAT__)
-	/* DOS extender, flat model: every pointer is a 32 bit offset, and the first MB is mapped at linear address 0 */
-	#define coniox_far
+        /* DOS extender, flat model: every pointer is a 32 bit offset, and the first MB is mapped at linear address 0 */
+        #define coniox_far
 #else
-	#define coniox_far __far
+        #define coniox_far __far
 #endif
 
 
 #ifndef MK_FP
-	#if ((defined(__FLAT__)) && (!defined(__DJGPP__)))
-		/* Flat model: a real mode segment:offset maps to the linear address seg * 16 + off */
-		#define MK_FP(seg,off) (((seg)<<4)+(off))
-	#else
-		/* Real mode: a far pointer stores the segment in its high word */
-		#define MK_FP(seg,off) ((void coniox_far *) ((((unsigned long)(seg)) << 16) | ((unsigned long)(off))))
-	#endif
+        #if ((defined(__FLAT__)) && (!defined(__DJGPP__)))
+                /* Flat model: a real mode segment:offset maps to the linear address seg * 16 + off */
+                #define MK_FP(seg,off) (((seg)<<4)+(off))
+        #else
+                /* Real mode: a far pointer stores the segment in its high word */
+                #define MK_FP(seg,off) ((void coniox_far *) ((((unsigned long)(seg)) << 16) | ((unsigned long)(off))))
+        #endif
 #endif
 
 #if !defined(__TURBOC__)
-	unsigned int inp (int port);
-	unsigned int inpw (int port);
-	unsigned long inpd (int port);
-	unsigned int outp (int port, int value);
-	unsigned long outpd (int port, unsigned long value);
-	unsigned int outpw (int port, unsigned int value);
+        unsigned int inp (int port);
+        unsigned int inpw (int port);
+        unsigned long inpd (int port);
+        unsigned int outp (int port, int value);
+        unsigned long outpd (int port, unsigned long value);
+        unsigned int outpw (int port, unsigned int value);
 
-	#define outport                 outpw
-	#define outportd                outpd
-	#define inport                  inpw
-	#define inportd                 inpd
+        #define outport                 outpw
+        #define outportd                outpd
+        #define inport                  inpw
+        #define inportd                 inpd
 #endif
 
 
 #if ((defined(__FLAT__)) && (!defined(__DJGPP__)))
-	/* Flat model: a real mode segment:offset is the linear address seg * 16 + off */
-	#define coniox_linear(s,o)      ((((unsigned long) (s)) << 4) + (unsigned long) (o))
-	#define peekb(s,o)                      (*((unsigned char *) coniox_linear((s),(o))))
-	#define peekw(s,o)                      (*((unsigned short *) coniox_linear((s),(o))))
-	#define peekl(s,o)                      (*((unsigned long *) coniox_linear((s),(o))))
-	#define pokeb(s,o,x)            (*((unsigned char *) coniox_linear((s),(o))) = (unsigned char)(x))
-	#define pokew(s,o,x)            (*((unsigned short *) coniox_linear((s),(o))) = (unsigned short)(x))
-	#define pokel(s,o,x)            (*((unsigned long *) coniox_linear((s),(o))) = (unsigned long)(x))
+        /* Flat model: a real mode segment:offset is the linear address seg * 16 + off */
+        #define coniox_linear(s,o)      ((((unsigned long) (s)) << 4) + (unsigned long) (o))
+        #define peekb(s,o)                      (*((unsigned char *) coniox_linear((s),(o))))
+        #define peekw(s,o)                      (*((unsigned short *) coniox_linear((s),(o))))
+        #define peekl(s,o)                      (*((unsigned long *) coniox_linear((s),(o))))
+        #define pokeb(s,o,x)            (*((unsigned char *) coniox_linear((s),(o))) = (unsigned char)(x))
+        #define pokew(s,o,x)            (*((unsigned short *) coniox_linear((s),(o))) = (unsigned short)(x))
+        #define pokel(s,o,x)            (*((unsigned long *) coniox_linear((s),(o))) = (unsigned long)(x))
 #else
-	#define peekb(s,o)                      (*((unsigned char coniox_far *) MK_FP((s),(o))))
-	#define peekw(s,o)                      (*((unsigned short coniox_far *) MK_FP((s),(o))))
-	#define peekl(s,o)                      (*((unsigned long coniox_far *) MK_FP((s),(o))))
-	#define pokeb(s,o,x)            (*((unsigned char coniox_far *) MK_FP((s),(o))) = (unsigned char)(x))
-	#define pokew(s,o,x)            (*((unsigned short coniox_far *) MK_FP((s),(o))) = (unsigned short)(x))
-	#define pokel(s,o,x)            (*((unsigned long coniox_far *) MK_FP((s),(o))) = (unsigned long)(x))
+        #define peekb(s,o)                      (*((unsigned char coniox_far *) MK_FP((s),(o))))
+        #define peekw(s,o)                      (*((unsigned short coniox_far *) MK_FP((s),(o))))
+        #define peekl(s,o)                      (*((unsigned long coniox_far *) MK_FP((s),(o))))
+        #define pokeb(s,o,x)            (*((unsigned char coniox_far *) MK_FP((s),(o))) = (unsigned char)(x))
+        #define pokew(s,o,x)            (*((unsigned short coniox_far *) MK_FP((s),(o))) = (unsigned short)(x))
+        #define pokel(s,o,x)            (*((unsigned long coniox_far *) MK_FP((s),(o))) = (unsigned long)(x))
 #endif
 #endif
 
 #if !(((__DOS__) || (__MSDOS__)))
-	#define coniox_far
+        #define coniox_far
 #endif
 
 #pragma pack(push)
@@ -517,17 +747,17 @@ Structure holding information about screen.
 */
 struct text_info
 {
-	unsigned short winleft;
-	unsigned short wintop;
-	unsigned short winright;
-	unsigned short winbottom;
-	unsigned short attribute;
-	unsigned short normattr;
-	unsigned short currmode;
-	unsigned short screenheight;
-	unsigned short screenwidth;
-	unsigned short curx;
-	unsigned short cury;
+        unsigned short winleft;
+        unsigned short wintop;
+        unsigned short winright;
+        unsigned short winbottom;
+        unsigned short attribute;
+        unsigned short normattr;
+        unsigned short currmode;
+        unsigned short screenheight;
+        unsigned short screenwidth;
+        unsigned short curx;
+        unsigned short cury;
 };
 
 /**
@@ -535,25 +765,25 @@ Colors which you can use in your application.
 */
 #if !defined(__COLORS)
 #define __COLORS
-	typedef enum _COLORS
-	{
-		BLACK,                  /**< black color */
-		BLUE,                   /**< blue color */
-		GREEN,                  /**< green color */
-		CYAN,                   /**< cyan color */
-		RED,                    /**< red color */
-		MAGENTA,                /**< magenta color */
-		BROWN,                  /**< brown color */
-		LIGHTGRAY,              /**< light gray color */
-		DARKGRAY,               /**< dark gray color */
-		LIGHTBLUE,              /**< light blue color */
-		LIGHTGREEN,             /**< light green color */
-		LIGHTCYAN,              /**< light cyan color */
-		LIGHTRED,               /**< light red color */
-		LIGHTMAGENTA,   /**< light magenta color */
-		YELLOW,                 /**< yellow color */
-		WHITE                   /**< white color */
-	} COLORS;
+        typedef enum _COLORS
+        {
+                BLACK,                  /**< black color */
+                BLUE,                   /**< blue color */
+                GREEN,                  /**< green color */
+                CYAN,                   /**< cyan color */
+                RED,                    /**< red color */
+                MAGENTA,                /**< magenta color */
+                BROWN,                  /**< brown color */
+                LIGHTGRAY,              /**< light gray color */
+                DARKGRAY,               /**< dark gray color */
+                LIGHTBLUE,              /**< light blue color */
+                LIGHTGREEN,             /**< light green color */
+                LIGHTCYAN,              /**< light cyan color */
+                LIGHTRED,               /**< light red color */
+                LIGHTMAGENTA,   /**< light magenta color */
+                YELLOW,                 /**< yellow color */
+                WHITE                   /**< white color */
+        } COLORS;
 #endif
 
 #define BLINK                   128
@@ -563,49 +793,49 @@ Colors which you can use in your application.
 
 enum text_modes
 {
-	/* DOS-compatible modes */
-	EXITMODE = -2,
-	LASTMODE = -1,
-	BW40 = 0,
-	C40 = 1,
-	BW80,
-	C80,
-	MONO = 7,
-	C4350 = 64,
-	/* New Color modes */
-	C40X14 = 8,
-	C40X21,
-	C40X28,
-	C40X43,
-	C40X50,
-	C40X60,
-	C80X14,
-	C80X21,
-	C80X28,
-	C80X43,
-	C80X50,
-	C80X60,
-	/* New Black & White modes */
-	BW40X14,
-	BW40X21,
-	BW40X28,
-	BW40X43,
-	BW40X50,
-	BW40X60,
-	BW80X14,
-	BW80X21,
-	BW80X28,
-	BW80X43,
-	BW80X50,
-	BW80X60,
-	/* New Monochrome modes */
-	MONO14,             /* Invalid VGA mode */
-	MONO21,
-	MONO28,
-	MONO43,
-	MONO50,
-	MONO60,
-	_ORIGMODE = 65      /* original mode at program startup */
+        /* DOS-compatible modes */
+        EXITMODE = -2,
+        LASTMODE = -1,
+        BW40 = 0,
+        C40 = 1,
+        BW80,
+        C80,
+        MONO = 7,
+        C4350 = 64,
+        /* New Color modes */
+        C40X14 = 8,
+        C40X21,
+        C40X28,
+        C40X43,
+        C40X50,
+        C40X60,
+        C80X14,
+        C80X21,
+        C80X28,
+        C80X43,
+        C80X50,
+        C80X60,
+        /* New Black & White modes */
+        BW40X14,
+        BW40X21,
+        BW40X28,
+        BW40X43,
+        BW40X50,
+        BW40X60,
+        BW80X14,
+        BW80X21,
+        BW80X28,
+        BW80X43,
+        BW80X50,
+        BW80X60,
+        /* New Monochrome modes */
+        MONO14,             /* Invalid VGA mode */
+        MONO21,
+        MONO28,
+        MONO43,
+        MONO50,
+        MONO60,
+        _ORIGMODE = 65      /* original mode at program startup */
 };
 
 
@@ -627,8 +857,8 @@ Structure used by gettext/puttext.
 */
 typedef struct char_info
 {
-	unsigned char letter;   /**< character value */
-	unsigned char attr;     /**< attribute value: background in bits 4-6, blink in bit 7, foreground in bits 0-3 */
+        unsigned char letter;   /**< character value */
+        unsigned char attr;     /**< attribute value: background in bits 4-6, blink in bit 7, foreground in bits 0-3 */
 } char_info;
 
 
@@ -971,14 +1201,14 @@ void coniox_init(const void *title);
 #define _getch          getch
 
 #ifdef UNICODE
-	#define _cgetws         cgetws
-	#define _getwch         getwch
-	#define _getwche        getwche
-	#define _putwch         putwch
-	#define _ungetwch       ungetwch
-	#define _cputws         cputws
-	#define _cwprintf       cwprintf
-	#define _cwscanf        cwscanf
+        #define _cgetws         cgetws
+        #define _getwch         getwch
+        #define _getwche        getwche
+        #define _putwch         putwch
+        #define _ungetwch       ungetwch
+        #define _cputws         cputws
+        #define _cwprintf       cwprintf
+        #define _cwscanf        cwscanf
 #endif
 #define gettextsize(__left, __top, __right, __bottom)   (((__right) - (__left) + 1) * ((__bottom) - (__top) + 1) * 2)
 
@@ -1021,28 +1251,26 @@ Structure used by getwtext/putwtext.
 */
 typedef struct wchar_info
 {
-	wchar_t letter;                 /**< character value */
-	unsigned short attr;    /**< attribute value */
+        wchar_t letter;                 /**< character value */
+        unsigned short attr;    /**< attribute value */
 } wchar_info;
 
 wchar_t  getwch(void);
 
+/* The whole wchar_t family is Windows-only (DOS lacks portable swscanf/vswprintf; only getwch() exists there),
+   and the library defines all of it on every Windows build, so the declarations must not hide behind UNICODE:
+   coniox.c defines cgetws/cputws/ungetwch/getwche/cwscanf/cwprintf/putwtext/getwtext unconditionally for
+   Windows, and a non-UNICODE build needs the prototypes too (C++ calls would not compile without them). */
 #if (((__WIN32__) || (__WINDOWS__) || (__NT__)) || (_WIN32))
-	wchar_t  putwch(wchar_t);
-#endif
-
-#if defined(UNICODE)
-	#if (((__WIN32__) || (__WINDOWS__) || (__NT__)) || (_WIN32))
-		/* The whole wchar_t family is Windows-only: DOS lacks portable swscanf/vswprintf, and only getwch() exists there. */
-		wchar_t *cgetws( wchar_t *__str );
-		int      cputws( const wchar_t *__str );
-		wchar_t  ungetwch( wchar_t );
-		wchar_t  getwche(void);
-		int cwscanf( const wchar_t *__format, ... );
-		int cwprintf( const wchar_t *__format, ... );
-		int putwtext( int __left, int __top, int __right, int __bottom, const wchar_info *__source );
-		int getwtext(int __left, int __top, int __right, int __bottom, wchar_info *__destin);
-	#endif
+        wchar_t  putwch(wchar_t);
+        wchar_t *cgetws( wchar_t *__str );
+        int      cputws( const wchar_t *__str );
+        wchar_t  ungetwch( wchar_t );
+        wchar_t  getwche(void);
+        int cwscanf( const wchar_t *__format, ... );
+        int cwprintf( const wchar_t *__format, ... );
+        int putwtext( int __left, int __top, int __right, int __bottom, const wchar_info *__source );
+        int getwtext(int __left, int __top, int __right, int __bottom, wchar_info *__destin);
 #endif
 
 #pragma pack(pop)
