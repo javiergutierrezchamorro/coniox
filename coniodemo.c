@@ -240,14 +240,17 @@ static int demo_wipeout(void)
 	gettext(1, 1, SW, SH, demo_fb);
 	for (phase = 0; phase < 8; phase++)
 	{
+		/* Phase p blanks only the cells whose diagonal index ((x + y) & 7) equals p:
+		   the ones with a smaller index were already blanked by an earlier phase, so
+		   the old ((x + y) & 7) <= phase) test rewrote the same 0x0020 cell up to
+		   8 times. Stepping x by 8 from the first match of the row ((phase - y) & 7)
+		   keeps every phase's frame content identical and cuts the wipes of a
+		   80x25 screen from 16000 tested stores to 2000 straight ones. */
 		for (y = 0; y < SH; y++)
 		{
-			for (x = 0; x < SW; x++)
+			for (x = (phase - y) & 7; x < SW; x += 8)
 			{
-				if (((x + y) & 7) <= phase)
-				{
-					demo_fb[(y * SW) + x] = 0x0020;
-				}
+				demo_fb[(y * SW) + x] = 0x0020;
 			}
 		}
 		fb_flush();
@@ -313,11 +316,12 @@ static int fx_intro(void)
 			}
 		}
 
-		/* Frame lines and version caption. */
+		/* Frame lines and version caption: y is 0 or 24 and x < SW by the loop,
+		   so the checked fb_set only added two compares per store. */
 		for (x = 0; x < SW; x++)
 		{
-			fb_set(x, 0, 0xCD, 0x08);
-			fb_set(x, 24, 0xCD, 0x08);
+			fb_set_fast(x, 0, 0xCD, 0x08);
+			fb_set_fast(x, 24, 0xCD, 0x08);
 		}
 		fb_text_centered(10, "V E R S I O N   5 . 0", 0x0B);
 
@@ -372,6 +376,17 @@ static int fx_intro(void)
 /* background, and cyan reads poorly next to it, so it becomes light blue. */
 static const unsigned char demo_logopal[6] = { 0x0C, 0x0E, 0x0F, 0x09, 0x0A, 0x0D };
 
+/* One report row inside the information window: yellow label at column 3, then the
+   caller prints its value in white at the same position (the 4-line pattern the report
+   below used to repeat ten times). */
+static void demo_row(int y, const char *label)
+{
+	textcolor(YELLOW);
+	gotoxy(3, y);
+	cputs(label);
+	textcolor(WHITE);
+}
+
 static int fx_info(void)
 {
 	struct text_info ti;
@@ -417,55 +432,25 @@ static int fx_info(void)
 
 	/* Report: one labeled row per line, everything inside the window. Labels in yellow, values in white: */
 	/* light cyan over the blue background read poorly, yellow keeps the contrast instead. */
-	textcolor(YELLOW);
-	gotoxy(3, 9);
-	cputs("Version:     ");
-	textcolor(WHITE);
+	demo_row(9, "Version:     ");
 	cprintf("%d.%02d (%s)", coniox_version / 100, coniox_version % 100, coniox_build);
-	textcolor(YELLOW);
-	gotoxy(3, 10);
-	cputs("Window:      ");
-	textcolor(WHITE);
+	demo_row(10, "Window:      ");
 	cprintf("%d,%d - %d,%d", ti.winleft, ti.wintop, ti.winright, ti.winbottom);
-	textcolor(YELLOW);
-	gotoxy(3, 11);
-	cputs("Attribute:   ");
-	textcolor(WHITE);
+	demo_row(11, "Attribute:   ");
 	cprintf("%d (normattr %d)", ti.attribute, ti.normattr);
-	textcolor(YELLOW);
-	gotoxy(3, 12);
-	cputs("Mode:        ");
-	textcolor(WHITE);
+	demo_row(12, "Mode:        ");
 	cprintf("%d", ti.currmode);
-	textcolor(YELLOW);
-	gotoxy(3, 13);
-	cputs("Screen:      ");
-	textcolor(WHITE);
+	demo_row(13, "Screen:      ");
 	cprintf("%dx%d", ti.screenwidth, ti.screenheight);
-	textcolor(YELLOW);
-	gotoxy(3, 14);
-	cputs("Cursor:      ");
-	textcolor(WHITE);
+	demo_row(14, "Cursor:      ");
 	cprintf("%d,%d", ti.curx, ti.cury);
-	textcolor(YELLOW);
-	gotoxy(3, 15);
-	cputs("Video:       ");
-	textcolor(WHITE);
+	demo_row(15, "Video:       ");
 	cprintf("directvideo %d, _wscroll %d", directvideo, _wscroll);
-	textcolor(YELLOW);
-	gotoxy(3, 16);
-	cputs("Platforms:   ");
-	textcolor(WHITE);
+	demo_row(16, "Platforms:   ");
 	cputs("DOS16 / DOS32 / WIN32 / WIN64");
-	textcolor(YELLOW);
-	gotoxy(3, 17);
-	cputs("Compilers:   ");
-	textcolor(WHITE);
+	demo_row(17, "Compilers:   ");
 	cputs("Watcom, OpenWatcom, Borland, DJGPP, MSVC, MinGW");
-	textcolor(YELLOW);
-	gotoxy(3, 18);
-	cputs("             ");
-	textcolor(WHITE);
+	demo_row(18, "             ");
 	cputs("Clang, Pelles C, TinyCC, Digital Mars, Embarcadero");
 
 	textcolor(YELLOW + BLINK);
@@ -563,7 +548,7 @@ static const char demo_msg[] =
 
 static int fx_scroller(void)
 {
-	int f, x, y, i, k, len, bx, by, dx, dy, edge;
+	int f, x, y, i, k, len, bx, by, dx, dy, edge, r;
 
 	_setcursortype(_NOCURSOR);
 	demo_fps = 1;
@@ -581,25 +566,44 @@ static int fx_scroller(void)
 		fb_clear();
 		for (x = 0; x < SW; x++)
 		{
-			fb_set(x, 0, 0xCD, 0x09);
-			fb_set(x, 24, 0xCD, 0x09);
+			fb_set_fast(x, 0, 0xCD, 0x09);
+			fb_set_fast(x, 24, 0xCD, 0x09);
 		}
 
-		/* Main sine scroller with per-column rainbow color and drop shadow. */
+		/* Main sine scroller with per-column rainbow color and drop shadow. The message and
+		   rainbow indices walk with a wrap compare instead of an IDIV per column (an 8086
+		   division costs ~25 cycles: the two loops used to spend ~160 of them per frame),
+		   and the cells sit in a guaranteed range (y in 6..17, x < SW), so the unchecked
+		   fb_set_fast replaces the bounded fb_set in the 480 stores of the frame. */
+		i = f % len;
+		r = f % 14;
 		for (x = 0; x < SW; x++)
 		{
-			i = (f + x) % len;
 			y = 11 + ((demo_sin[((f + x) * 3) & 255] * 6) / 128);
-			fb_set(x, y, demo_msg[i], demo_rainbow[(x + f) % 14]);
-			fb_set(x, y + 1, demo_msg[i], 0x08);
+			fb_set_fast(x, y, demo_msg[i], demo_rainbow[r]);
+			fb_set_fast(x, y + 1, demo_msg[i], 0x08);
+			if (++i == len)
+			{
+				i = 0;
+			}
+			if (++r == 14)
+			{
+				r = 0;
+			}
 		}
 
-		/* Counter-scrolling dim echo near the bottom. */
+		/* Counter-scrolling dim echo near the bottom: same compare-based wrap, walking
+		   the message backwards from ((2f + 77) mod len). */
+		i = ((f * 2) + 77 + (len * 4)) % len;
 		for (x = 0; x < SW; x++)
 		{
-			i = ((f * 2) + 77 - x + (len * 4)) % len;
 			y = 21 + ((demo_sin[((f + x) * 2 + 64) & 255] * 2) / 128);
-			fb_set(x, y, demo_msg[i], 0x08);
+			fb_set_fast(x, y, demo_msg[i], 0x08);
+			if (i == 0)
+			{
+				i = len;
+			}
+			i--;
 		}
 
 		/* Bouncing module box drawn on top of the scroller. */
@@ -621,7 +625,7 @@ static int fx_scroller(void)
 			for (x = 0; x < 9; x++)
 			{
 				edge = (y == 0 || y == 3 || x == 0 || x == 8);
-				fb_set(bx + x, by + y, edge ? 0xDB : ' ', 0x2F);
+				fb_set_fast(bx + x, by + y, edge ? 0xDB : ' ', 0x2F);
 			}
 		}
 		fb_text(bx + 1, by + 1, "CONIOX", 0x2F);
@@ -1069,7 +1073,7 @@ static int fx_benchmark(void)
 				case 3:
 					for (i = 0; i < 1000; i++)
 					{
-						cprintf("Line %u with cprintf writting here\r\n", i);
+						cprintf("Line %u with cprintf writing here\r\n", i);
 					}
 					break;
 				case 4:
@@ -1127,7 +1131,7 @@ static int fx_benchmark(void)
 		{
 			gotoxy(1, 1);
 		}
-		cprintf("\r\nThose was %lu x %s\r\n", loops, bench[test].what);
+		cprintf("\r\nThat was %lu x %s\r\n", loops, bench[test].what);
 		cprintf("It took %ld clocks (%d clocks are a second), %lu ms\r\n", (long) (stop - start), (int) CLOCKS_PER_SEC, ms);
 		if (ms != 0)
 		{
@@ -1188,8 +1192,8 @@ static int fx_credits(void)
 		fb_clear();
 		for (i = 0; i < SW; i++)
 		{
-			fb_set(i, 0, 0xCD, 0x08);
-			fb_set(i, 24, 0xCD, 0x08);
+			fb_set_fast(i, 0, 0xCD, 0x08);
+			fb_set_fast(i, 24, 0xCD, 0x08);
 		}
 
 		if (t > 8)

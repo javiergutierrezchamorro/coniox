@@ -1327,8 +1327,9 @@ int cwprintf(const wchar_t *__format, ...)
 /* WINDOWS ONLY (Non portable) */
 /* ----------------------------------------------------------------------------------------------------------------- */
 #if ((__WIN32__) || (__WINDOWS__) || (__NT__)) || (_WIN32)
-#include <windows.h>
-#include <wincon.h>
+/* <windows.h> is already included at the top of this file (it must precede the deferred-output
+   state), and it pulls <wincon.h> in the Platform SDK, so the two includes that used to sit
+   here only re-armed their include guards. */
 
 
 /* ----------------------------------------------------------------------------------------------------------------- */
